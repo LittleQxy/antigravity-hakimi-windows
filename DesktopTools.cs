@@ -374,7 +374,9 @@ namespace HakimiDesktop
                 }
                 report.Add("官方安装目录    " + (data.sourceDir ?? "—"));
                 if (data.doctor != null) {
-                    string[,] lines = { {"hostPath","副本程序"}, {"hostSigner","副本签名"}, {"sourceSigner","来源签名"},
+                    string[,] lines = { {"hostPath","副本程序"}, {"hostSigner","副本 EXE 签名"}, {"sourceSigner","来源 EXE 签名"},
+                        {"hostCarrierSigner","副本官方安装包签名"}, {"sourceCarrierSigner","来源官方安装包签名"},
+                        {"hostCarrierPath","副本认证底包"}, {"sourceCarrierPath","来源认证底包"},
                         {"profilePath","窗口资料"}, {"dashboardPresent","本地看板"}, {"bundledPluginPresent","随包侧栏插件"},
                         {"installedPluginManifestPresent","用户已安装侧栏插件"}, {"privateVendorUpdateManifestPresent","副本含厂商更新清单"} };
                     for (int i = 0; i < lines.GetLength(0); i++) {

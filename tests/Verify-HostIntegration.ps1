@@ -1,5 +1,86 @@
-# Load this function before switching the CI shell to Restricted. It never starts
-# the vendor's sign-in code, registers a URI handler, opens a browser, or handles a callback.
+# Load these functions before switching the CI shell to Restricted. They never start
+# the vendor's sign-in code, register a URI handler, open a browser, or handle a callback.
+function Assert-HakimiNoPeCertificate([string]$ImagePath) {
+    $inputFile = [IO.File]::OpenRead($ImagePath)
+    $reader = New-Object IO.BinaryReader($inputFile)
+    try {
+        if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Expected a PE image.' }
+        $inputFile.Position = 0x3c
+        $pe = [long]$reader.ReadUInt32()
+        if ($pe -lt 64 -or $pe + 24 -gt $inputFile.Length) { throw 'Invalid PE header offset.' }
+        $inputFile.Position = $pe
+        if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid PE signature.' }
+        $inputFile.Position = $pe + 20
+        $optionalSize = $reader.ReadUInt16()
+        $optional = $pe + 24
+        $inputFile.Position = $optional
+        $magic = $reader.ReadUInt16()
+        if ($magic -eq 0x20b) { $directory = 112 } elseif ($magic -eq 0x10b) { $directory = 96 } else { throw 'Unknown PE format.' }
+        if ($optionalSize -lt $directory + 40 -or $optional + $optionalSize -gt $inputFile.Length) {
+            throw 'Truncated PE optional header.'
+        }
+        $inputFile.Position = $optional + $directory + 32
+        $offset = $reader.ReadUInt32(); $size = $reader.ReadUInt32()
+        if ($offset -ne 0 -or $size -ne 0) { throw 'Trust provider reported NotSigned but a PE certificate table is present.' }
+    } finally { $reader.Dispose(); $inputFile.Dispose() }
+}
+
+function Assert-HakimiCarrierPayload([string]$PrivateHost, [string]$SourceDir) {
+    $cache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'HakimiDesktop\OfficialCache\current'
+    if ([IO.Path]::GetFullPath($SourceDir).TrimEnd('\') -ine (Join-Path $cache 'host')) { throw 'Expected the official cache created by this clean runner.' }
+    $outer = Join-Path $cache 'google-setup.exe'
+    $cached = [IO.File]::ReadAllText((Join-Path $cache 'manifest.json')) | ConvertFrom-Json
+    $signature = Get-AuthenticodeSignature -LiteralPath $outer
+    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate -or $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC') {
+        throw 'Cached outer installer does not have a valid Google LLC Authenticode signature.'
+    }
+
+    # Re-read the release digest from the publisher rather than trusting a local receipt.
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $feed = 'https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-' + $arch + '-win.yml'
+    $reply = Invoke-WebRequest -UseBasicParsing -Uri $feed -MaximumRedirection 0 -TimeoutSec 30
+    $yaml = if ($reply.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($reply.Content) } else { [string]$reply.Content }
+    $v = [regex]::Match($yaml,'(?m)^version:\s*(\d+\.\d+\.\d+)\s*$')
+    $file = [regex]::Match($yaml,'(?m)^\s*-\s+url:\s*(\S+)\s*\r?\n[ \t]+sha512:\s*(\S+)\s*\r?\n[ \t]+size:\s*(\d+)\s*$')
+    if (!$v.Success -or !$file.Success -or $v.Groups[1].Value -cne $cached.version -or
+        $file.Groups[1].Value -cne $cached.url -or $file.Groups[2].Value -cne $cached.sha512) {
+        throw 'The currently published Google release no longer matches this CI acquisition; retry against the new release.'
+    }
+    $outerInfo = Get-Item -LiteralPath $outer
+    if ($outerInfo.Length -ne [long]$file.Groups[3].Value -or $outerInfo.Length -ne [long]$cached.size) { throw 'Outer installer size mismatch.' }
+    $publishedHash = [BitConverter]::ToString([Convert]::FromBase64String($file.Groups[2].Value)).Replace('-','')
+    if ((Get-FileHash -LiteralPath $outer -Algorithm SHA512).Hash -ine $publishedHash) { throw 'Outer installer differs from the Google release SHA-512.' }
+
+    # Independent NSIS reader (preinstalled on the hosted runner). Reopen the authenticated
+    # envelope, so two identically altered trees or a forged receipt cannot make this check pass.
+    $tool = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+    if (![IO.File]::Exists($tool)) { throw 'Expected the GitHub Windows runner 7-Zip installation.' }
+    $work = Join-Path $env:RUNNER_TEMP ('hakimi-envelope-ci-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($work)
+    try {
+        $listing = & $tool l -ba -slt -- $outer
+        if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the Google-signed NSIS installer.' }
+        $entries = @($listing | ForEach-Object {
+            if ($_ -match '^Path = (\$PLUGINSDIR[\\/]app-[\w-]+\.7z)$') { $Matches[1] }
+        })
+        if ($entries.Count -ne 1) { throw 'Could not identify a unique official desktop payload.' }
+        & $tool e -y -bd "-o$work" -- $outer $entries[0] | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract the original nested archive.' }
+        $inner = Join-Path $work ([IO.Path]::GetFileName($entries[0]))
+        $payload = Join-Path $work 'payload'
+        & $tool x -y -bd "-o$payload" -- $inner 'Antigravity.exe' 'resources\app.asar' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract original desktop files from signed envelope.' }
+        foreach ($entry in @('Antigravity.exe','resources\app.asar')) {
+            $expected = (Get-FileHash -LiteralPath (Join-Path $payload $entry) -Algorithm SHA256).Hash
+            foreach ($tree in @($SourceDir,$PrivateHost)) {
+                if ((Get-FileHash -LiteralPath (Join-Path $tree $entry) -Algorithm SHA256).Hash -cne $expected) {
+                    throw "Desktop content differs from the independent Google package extraction: $entry"
+                }
+            }
+        }
+    } finally { Remove-Item -LiteralPath $work -Recurse -Force }
+}
+
 function Test-HakimiHostIntegration {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Launcher,
@@ -10,12 +91,16 @@ function Test-HakimiHostIntegration {
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'CI runner required.' }
     $image = Join-Path $PrivateHost 'Antigravity.exe'
     $asar = Join-Path $PrivateHost 'resources\app.asar'
+    Assert-HakimiCarrierPayload $PrivateHost $SourceDir
     $signed = Get-AuthenticodeSignature -LiteralPath $image
-    if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC') {
-        throw 'Expected a valid Google-signed installed desktop.'
-    }
-    if ((Get-FileHash -LiteralPath $asar).Hash -ne (Get-FileHash -LiteralPath (Join-Path $SourceDir 'resources\app.asar')).Hash) {
-        throw 'Copied app.asar differs from the approved source.'
+    if ($signed.Status -eq 'Valid') {
+        if (!$signed.SignerCertificate -or $signed.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC') {
+            throw 'Unexpected signer on the inner desktop executable.'
+        }
+    } elseif ($signed.Status -eq 'NotSigned') {
+        Assert-HakimiNoPeCertificate $image
+    } else {
+        throw "Invalid existing signature on the inner desktop executable: $($signed.Status)"
     }
     # Read only package.json and the published app entry, never execute JavaScript from the ASAR.
     $metadata = @'
@@ -125,7 +210,7 @@ public static class HakimiHostRoutes {
             } finally { CloseHandle(child.thread); CloseHandle(child.process); }
         }
     }
-    public static void Verify(string launcher,string installed,string cached,string fixture) {
+    public static void Verify(string launcher,string installed,string cached,string fixture,bool signedInner) {
         BindingFlags flags=BindingFlags.Static|BindingFlags.NonPublic;
         Type program=Assembly.LoadFrom(launcher).GetType("HakimiDesktop.Program",true);
         MethodInfo route=program.GetMethod("DesktopStartInfo",flags), source=program.GetMethod("SignInHost",flags),
@@ -133,7 +218,9 @@ public static class HakimiHostRoutes {
         Check(route!=null && source!=null && profilePids!=null,"Missing host route methods.");
         string explicitOrigin=Path.Combine(fixture,"Existing App");
         string bad=Path.Combine(fixture,"Invalid App");
-        Check(Same((string)source.Invoke(null,new object[]{explicitOrigin}),explicitOrigin),"Valid official installation was ignored.");
+        string expected=signedInner ? explicitOrigin : installed;
+        Check(Same((string)source.Invoke(null,new object[]{explicitOrigin}),expected),
+            "Sign-in did not distinguish an individually signed host from an incomplete unsigned app tree.");
         foreach(string unavailable in new string[]{null,cached,bad,Path.Combine(fixture,"gone")})
             Check(Same((string)source.Invoke(null,new object[]{unavailable}),installed),"Cannot use the verified private host for default-profile login.");
         string profile=Path.Combine(fixture,"User "+(char)0x7c73+" Profile");
@@ -169,7 +256,7 @@ public static class HakimiHostRoutes {
         }
         [IO.File]::WriteAllText((Join-Path $bad 'Antigravity.exe'),'invalidated source fixture')
         [IO.File]::WriteAllText((Join-Path $bad 'resources\app.asar'),'invalidated source fixture')
-        [HakimiHostRoutes]::Verify($Launcher,$PrivateHost,$SourceDir,$fixture)
-        Write-Host "Verified real Google Desktop $metadata ASAR, signature, cached/official routing, Windows argv and PID discrimination between two suspended signed images. Interactive login remains unverified."
+        [HakimiHostRoutes]::Verify($Launcher,$PrivateHost,$SourceDir,$fixture,($signed.Status -eq 'Valid'))
+        Write-Host "Verified Google Desktop $metadata signed outer/official SHA-512, independent EXE and ASAR contents, inner signature status $($signed.Status), route argv and suspended image PID selection. Interactive login remains unverified."
     } finally { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }

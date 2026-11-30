@@ -216,19 +216,92 @@ namespace HakimiDesktop
                 throw new IOException("请选择本机磁盘上的官方桌面程序。");
         }
 
-        internal static Version VerifyHost(string root, bool official)
+        internal sealed class HostEvidence
+        {
+            internal Version Version;
+            internal IDictionary<string,string> Catalog;
+            internal string Carrier;
+            internal bool FromSignedPayload { get { return Catalog!=null; } }
+        }
+
+        internal sealed class MissingPayloadEvidence : IOException
+        {
+            internal MissingPayloadEvidence(Exception e):base("缺少该桌面版本的 Google 签名安装包，请在安装或同步时获取。",e) { }
+        }
+
+        internal static void EnsureSourceEvidence(string root)
+        {
+            LocalSource(root);
+            string exe=Path.Combine(root,"Antigravity.exe"); Plain(exe);
+            Version version=HostVersion(root);
+            if (!VerifyGoogleTrust(exe,true)) OfficialSource.EnsureEvidenceForLocal(version);
+        }
+
+        internal static Version VerifyHost(string root,bool official)
+        {
+            return InspectEvidence(root,official,true).Version;
+        }
+
+        internal static HostEvidence InspectEvidence(string root,bool official,bool wholeTree)
         {
             if (official) LocalSource(root);
-            string exe = Path.Combine(root, "Antigravity.exe");
-            Plain(exe); Plain(Path.Combine(root, "resources", "app.asar"));
+            string exe=Path.Combine(root,"Antigravity.exe"), asar=Path.Combine(root,"resources","app.asar");
+            Plain(exe); Plain(asar);
             if (official) {
-                string manifest = Path.Combine(root, "resources", "app-update.yml");
-                Plain(manifest);
+                string manifest=Path.Combine(root,"resources","app-update.yml"); Plain(manifest);
                 if (!File.Exists(manifest)) throw new IOException("无法识别官方更新布局（缺少 app-update.yml）。");
             }
-            var version = HostVersion(root);
-            VerifyGoogle(exe);
-            return version;
+            var evidence=new HostEvidence { Version=HostVersion(root) };
+            if (VerifyGoogleTrust(exe,true)) return evidence;
+            // No embedded signature is permitted only with a complete authenticated Google carrier catalog.
+            try { evidence.Catalog=OfficialSource.GetPayloadCatalog(evidence.Version); }
+            catch (FileNotFoundException e) { throw new MissingPayloadEvidence(e); }
+            evidence.Carrier=OfficialSource.CarrierPath(evidence.Version);
+            if (evidence.Catalog==null || evidence.Catalog.Count==0 || String.IsNullOrEmpty(evidence.Carrier))
+                throw new IOException("缺少与桌面版本匹配的已签名官方安装包。");
+            MatchMember(evidence,"Antigravity.exe",Digest(exe));
+            MatchMember(evidence,@"resources\app.asar",Digest(asar));
+            if (wholeTree) VerifyContents(root,official,evidence,null);
+            return evidence;
+        }
+
+        private static void MatchMember(HostEvidence evidence,string relative,string digest)
+        {
+            string trusted;
+            if (!evidence.Catalog.TryGetValue(relative,out trusted) || !String.Equals(digest,trusted,StringComparison.OrdinalIgnoreCase))
+                throw new IOException("桌面文件与 Google 签名安装包不一致："+relative);
+        }
+
+        // Source-only installer helpers can sit beside an installed Google app. They never enter the
+        // private working tree. Everything copied must exactly match the authenticated archive inventory.
+        private static void VerifyContents(string root,bool official,HostEvidence evidence,Dictionary<string,string> copied)
+        {
+            string prefix=Canonical(root);
+            var remaining=evidence.FromSignedPayload ? new HashSet<string>(evidence.Catalog.Keys,StringComparer.OrdinalIgnoreCase) : null;
+            if (remaining!=null) remaining.RemoveWhere(Excluded);
+            foreach (string file in Entries(prefix)) {
+                string relative=file.Substring(prefix.Length);
+                if (Directory.Exists(file)) continue;
+                if (Excluded(relative)) {
+                    if (!official) throw new IOException("副本包含仅限官方安装的文件："+relative);
+                    // Verify the source update manifest against the signed payload whenever it is present there.
+                    if (evidence.FromSignedPayload && evidence.Catalog.ContainsKey(relative)) MatchMember(evidence,relative,Digest(file));
+                    continue;
+                }
+                string digest=Digest(file);
+                if (remaining!=null) {
+                    MatchMember(evidence,relative,digest);
+                    if (!remaining.Remove(relative)) throw new IOException("桌面文件重复："+relative);
+                }
+                if (copied!=null) {
+                    string expected;
+                    if (!copied.TryGetValue(relative,out expected) || expected!=digest)
+                        throw new IOException("复制期间官方目录发生变化："+relative);
+                    copied.Remove(relative);
+                }
+            }
+            if ((remaining!=null && remaining.Count!=0) || (copied!=null && copied.Count!=0))
+                throw new IOException("桌面文件不完整，已取消安装或同步。");
         }
 
         private static bool Excluded(string name)
@@ -240,31 +313,25 @@ namespace HakimiDesktop
 
         internal static void CopyHost(string source, string destination)
         {
-            string prefix = Canonical(source);
-            var expected = VerifyHost(source, true);
+            string prefix=Canonical(source);
+            var evidence=InspectEvidence(source,true,false);
             Directory.CreateDirectory(destination);
-            var hashes = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            var hashes=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
             foreach (string p in Entries(prefix)) {
-                string rel = p.Substring(prefix.Length);
-                string dest = Child(destination, rel);
+                string rel=p.Substring(prefix.Length);
+                string dest=Child(destination,rel);
                 if (Directory.Exists(p)) { Directory.CreateDirectory(dest); continue; }
                 if (Excluded(rel)) continue;
-                using (var src = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    src.CopyTo(output);
-                hashes.Add(rel, Digest(dest));
+                using (var input=new FileStream(p,FileMode.Open,FileAccess.Read,FileShare.Read))
+                using (var output=new FileStream(dest,FileMode.CreateNew,FileAccess.Write,FileShare.None)) input.CopyTo(output);
+                string digest=Digest(dest);
+                if (evidence.FromSignedPayload) MatchMember(evidence,rel,digest);
+                hashes.Add(rel,digest);
             }
-            // Verify the complete final source set, including changed or newly added sidecars.
-            foreach (string p in Entries(prefix)) {
-                string rel = p.Substring(prefix.Length);
-                if (Directory.Exists(p) || Excluded(rel)) continue;
-                string hash;
-                if (!hashes.TryGetValue(rel, out hash) || Digest(p) != hash)
-                    throw new IOException("复制期间官方安装发生变化，请在官方更新结束后重试。");
-                hashes.Remove(rel);
-            }
-            if (hashes.Count != 0 || VerifyHost(destination, false) != expected)
-                throw new IOException("副本校验失败，请重试。");
+            VerifyContents(source,true,evidence,hashes);
+            var result=InspectEvidence(destination,false,evidence.FromSignedPayload);
+            if (result.Version!=evidence.Version || result.FromSignedPayload!=evidence.FromSignedPayload)
+                throw new IOException("复制期间桌面版本或签名证据发生变化。");
         }
 
         internal static string ReadOrigin()
@@ -293,7 +360,30 @@ namespace HakimiDesktop
         [DllImport("wintrust.dll", ExactSpelling=true)] private static extern IntPtr WTHelperGetProvSignerFromChain(IntPtr data, uint index, bool counterSigner, uint counterIndex);
         [DllImport("wintrust.dll", ExactSpelling=true)] private static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint index);
 
-        internal static void VerifyGoogle(string path)
+        internal static void VerifyGoogle(string path) { VerifyGoogleTrust(path,false); }
+
+        private static bool NoEmbeddedCertificate(FileStream file)
+        {
+            using (var read=new BinaryReader(file,Encoding.UTF8,true)) {
+                file.Position=0;
+                if (file.Length<64 || read.ReadUInt16()!=0x5a4d) throw new InvalidDataException("桌面程序缺少有效 PE 文件头。");
+                file.Position=0x3c; long pe=read.ReadUInt32();
+                if (pe>file.Length-24) throw new InvalidDataException("桌面程序 PE 文件头超出范围。");
+                file.Position=pe; if (read.ReadUInt32()!=0x4550) throw new InvalidDataException("桌面程序 PE 签名无效。");
+                file.Position=pe+20; int bytes=read.ReadUInt16(); long header=pe+24;
+                if (bytes<96 || header+bytes>file.Length) throw new InvalidDataException("桌面程序可选头损坏。");
+                file.Position=header; int magic=read.ReadUInt16();
+                int directory=magic==0x20b?112:magic==0x10b?96:0;
+                if (directory==0 || bytes<directory) throw new InvalidDataException("无法读取 PE 数据目录。");
+                file.Position=header+directory-4;
+                if (read.ReadUInt32()<=4) return true;
+                if (bytes<directory+40) throw new InvalidDataException("PE 证书目录不完整。");
+                file.Position=header+directory+32;
+                return read.ReadUInt32()==0 && read.ReadUInt32()==0;
+            }
+        }
+
+        private static bool VerifyGoogleTrust(string path,bool allowProvenUnsigned)
         {
             Guid action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
             using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
@@ -304,6 +394,7 @@ namespace HakimiDesktop
                     flags = 0x80 }; // WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
                 try {
                     int status = WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+                    if (allowProvenUnsigned && status==unchecked((int)0x800B0100) && NoEmbeddedCertificate(input)) return false;
                     if (status != 0) throw new IOException("Windows 无法验证官方桌面程序签名（0x" + status.ToString("X8") + "）。");
                     IntPtr provider = WTHelperProvDataFromStateData(data.state);
                     IntPtr signer = provider == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
@@ -312,6 +403,7 @@ namespace HakimiDesktop
                     var prefix = (ProviderCertificatePrefix)Marshal.PtrToStructure(cert, typeof(ProviderCertificatePrefix));
                     using (var publisher = new X509Certificate2(prefix.cert))
                         if (publisher.GetNameInfo(X509NameType.SimpleName, false) != "Google LLC") throw new IOException("桌面程序发布者不是 Google LLC。");
+                    return true;
                 } finally {
                     if (data.state != IntPtr.Zero) { data.action = 2; WinVerifyTrust(new IntPtr(-1), ref action, ref data); }
                     Marshal.DestroyStructure(ptr, typeof(TrustFile)); Marshal.FreeHGlobal(ptr);

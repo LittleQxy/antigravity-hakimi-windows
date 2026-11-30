@@ -130,7 +130,8 @@ namespace HakimiDesktop
                     NativeHost.Owned(NativeHost.Root);
                     NativeMaintenance.RecoverIfNeeded();
                 }
-                Version desk = NativeHost.VerifyHost(source,true);
+                NativeHost.EnsureSourceEvidence(source);
+                Version desk = NativeHost.InspectEvidence(source,true,false).Version;
                 string current = Path.Combine(NativeHost.Root,"Hakimi.exe");
                 NativeHost.Plain(current);
                 Version installedClient = File.Exists(current) ? AssemblyName.GetAssemblyName(current).Version : null;
@@ -220,6 +221,10 @@ namespace HakimiDesktop
             int parentPid=0; long parentStart=0; bool preparedCache=false;
             string source=null, operation=null;
             foreach (string a in args) if (a=="--quiet") quiet=true;
+            if (quiet) {
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)){AutoFlush=true});
+                Console.SetError(new StreamWriter(Console.OpenStandardError(),new UTF8Encoding(false)){AutoFlush=true});
+            }
             try {
                 for (int i=0;i<args.Length;i++) {
                     switch(args[i]) {

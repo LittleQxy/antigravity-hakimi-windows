@@ -6,7 +6,7 @@
 
 在 [GitHub Releases](https://github.com/LittleQxy/antigravity-hakimi-windows/releases) 下载 Windows ZIP，完整解压后双击 **HakimiSetup.exe**。它使用当前用户权限，安装、维护和卸载均由原生 Windows 程序完成，支持默认的 PowerShell Restricted 策略。运行环境为 Windows 10/11 64 位和 .NET Framework 4.8。也可以[下载源码](https://github.com/LittleQxy/antigravity-hakimi-windows/archive/refs/heads/main.zip)自行编译。
 
-1. **选择底包。** 可以复用已安装的 Google Antigravity **App**，或选择「从 Google 下载」。下载路径核对 x64 / ARM64 官方清单、大小和 SHA-512，再检查外层安装包和内层桌面程序的 Google LLC 签名。只解包到当前用户的缓存，无需运行 Google 安装器。断网时可选「使用离线缓存」。需要支持 7z 的系统 tar.exe 或已安装的 7-Zip。首次下载约 160–170 MB，具体大小由官方清单确定。
+1. **选择底包。** 可以复用已安装的 Google Antigravity **App**，或选择「从 Google 下载」。下载路径核对 x64 / ARM64 官方清单、大小和 SHA-512，验证原厂安装包的 Google LLC Authenticode 签名。桌面 EXE 有独立签名时核验该签名，原厂无独立签名的文件则必须逐项匹配已验签底包中的原始内容。只解包到当前用户的缓存，无需运行 Google 安装器。断网时可选「使用离线缓存」。需要支持 7z 的系统 tar.exe 或已安装的 7-Zip。首次下载约 160–170 MB，具体大小由官方清单确定。
 2. **打开聊天。** 桌面「哈基米」使用独立资料目录。首次登录或浏览器回跳到另一个窗口时，从开始菜单打开 **哈基米登录**（或托盘「在官方窗口登录」），在 Google 默认窗口完成登录后回到哈基米。此入口直接交给 Google 桌面程序，使用其账号权限和地区要求。真实账号的浏览器登录仍需在使用者的机器上完成。
 3. **升级旧版。** 保存工作、退出旧版聊天和托盘，再运行新版安装器。安装目录为 `%LOCALAPPDATA%\Programs\HakimiDesktop`。升级分别检查哈基米和 Google 宿主版本；文件、快捷方式和卸载登记使用同一个恢复记录。中断后重开安装器会尝试恢复。开始菜单另有「哈基米维护」和「哈基米用量」。
 4. **使用统计。** 安装 [Node.js 22 或更高版本](https://nodejs.org/en/download)，并让 `node.exe` 在 PATH 中。使用过旧版侧栏插件的用户可按下文命令更新插件。
@@ -19,7 +19,7 @@
 .\HakimiSetup.exe --offline
 ```
 
-发行包附有 `SHA256SUMS`。可使用 Windows 的 `Get-FileHash -Algorithm SHA256` 对照校验。Google 底包保留原厂签名，哈基米自己的 EXE 由公开 Windows CI 构建，目前没有独立的商业代码签名。
+发行包附有 `SHA256SUMS`。可使用 Windows 的 `Get-FileHash -Algorithm SHA256` 对照校验。桌面副本保留 Google 分发的原始字节。安装器会明确区分 EXE 自身签名和来自签名安装包的完整文件校验，哈基米自己的 EXE 由公开 Windows CI 构建，目前没有独立的商业代码签名。
 
 ## 在聊天里使用
 

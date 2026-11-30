@@ -57,6 +57,48 @@ namespace HakimiDesktop
                 Check(before==Snapshot() && !Directory.Exists(NativeSetup.Work),"Filesystem/shortcuts/ARP mismatch after rollback at "+step);
             }
         }
+        private static void Integrity()
+        {
+            var evidence=NativeHost.InspectEvidence(NativeHost.Host,false,true);
+            // An embedded Google signature is enforced directly by WinVerifyTrust on releases that include one.
+            string unrelated=Path.Combine(Environment.GetEnvironmentVariable("RUNNER_TEMP"),"unrelated-hakimi-source-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(unrelated,"resources"));
+            try {
+                File.Copy(Assembly.GetExecutingAssembly().Location,Path.Combine(unrelated,"Antigravity.exe"));
+                File.WriteAllText(Path.Combine(unrelated,"resources","app.asar"),"unrelated installer test");
+                File.WriteAllText(Path.Combine(unrelated,"resources","app-update.yml"),"unrelated installer test");
+                bool rejected=false;
+                try { NativeHost.VerifyHost(unrelated,true); } catch(IOException) { rejected=true; }
+                Check(rejected,"An unrelated unsigned local executable was accepted as Google Desktop.");
+            } finally { Directory.Delete(unrelated,true); }
+            if (!evidence.FromSignedPayload) return;
+            string extra=Path.Combine(NativeHost.Host,"hakimi-smoke-unexpected.txt");
+            Action mustReject=delegate {
+                bool rejected=false;
+                try { NativeHost.VerifyHost(NativeHost.Host,false); } catch(IOException) { rejected=true; }
+                Check(rejected,"Unsigned payload accepted changed or incomplete contents.");
+            };
+            File.WriteAllText(extra,"unexpected integrity fixture");
+            try { mustReject(); } finally { File.Delete(extra); }
+            string asar=Path.Combine(NativeHost.Host,"resources","app.asar");
+            byte original;
+            using (var f=new FileStream(asar,FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {
+                original=(byte)f.ReadByte(); f.Position=0; f.WriteByte((byte)(original^1)); f.Flush(true);
+            }
+            try { mustReject(); } finally {
+                using (var f=new FileStream(asar,FileMode.Open,FileAccess.Write,FileShare.None)) { f.WriteByte(original); f.Flush(true); }
+            }
+            string sidecar=null;
+            foreach (string name in evidence.Catalog.Keys) {
+                if (name.EndsWith(".pak",StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(NativeHost.Child(NativeHost.Host,name))) { sidecar=NativeHost.Child(NativeHost.Host,name); break; }
+            }
+            Check(sidecar!=null,"No real resource for missing-member fixture.");
+            string backup=Path.Combine(NativeHost.Root,"smoke-missing-"+Guid.NewGuid().ToString("N"));
+            File.Move(sidecar,backup);
+            try { mustReject(); } finally { File.Move(backup,sidecar); }
+            Check(NativeHost.InspectEvidence(NativeHost.Host,false,true).FromSignedPayload,"Payload did not re-verify after restoration.");
+        }
         [STAThread]
         private static int Main(string[] args)
         {
@@ -78,6 +120,8 @@ namespace HakimiDesktop
                 } else if (op=="recover") {
                     using(NativeHost.MutationLock()) NativeSetup.Recover();
                     Check(File.ReadAllText(Saved)==Snapshot() && !Directory.Exists(NativeSetup.Work),"Crash recovery mismatch.");
+                } else if (op=="integrity") {
+                    using(NativeHost.MutationLock()) Integrity();
                 } else if (op=="lifecycle") {
                     bool clientRejected=false,hostRejected=false;
                     try { NativeSetup.CheckVersions(new Version(0,3),new Version(0,4),new Version(3,0),new Version(2,0)); }
@@ -91,15 +135,15 @@ namespace HakimiDesktop
                         using(var child=Process.Start(new ProcessStartInfo(helper,"hold"){UseShellExecute=false,CreateNoWindow=true})) {
                             try {
                                 Check(NativeMaintenance.PrivateHostRunning(),"Nested sidecar ignored.");
-                                using(NativeHost.MutationLock()) {
-                                    // A Doctor probe must succeed even while another thread owns the writer mutex.
-                                    var probe=System.Threading.Tasks.Task.Run(()=>NativeMaintenance.Read("Doctor"));
-                                    Check(probe.Wait(90000) && probe.Result.ok,"Read-only doctor serialized with writers.");
-                                }
                             } finally { if(!child.HasExited) child.Kill(); child.WaitForExit(); }
                         }
                     } finally { if(File.Exists(helper)) File.Delete(helper); }
                     Check(!NativeMaintenance.PrivateHostRunning(),"Process wait did not release.");
+                    // A healthy, unmodified private host must pass even while a different thread owns the installer write lock.
+                    using(NativeHost.MutationLock()) {
+                        var probe=System.Threading.Tasks.Task.Run(()=>NativeMaintenance.Read("Doctor"));
+                        Check(probe.Wait(180000) && probe.Result.ok,"Read-only doctor serialized with writers or failed a clean integrity audit.");
+                    }
                     var src=NativeHost.ReadOrigin(); var version=NativeHost.VerifyHost(src,true);
                     using(NativeHost.MutationLock()) NativeMaintenance.RefreshVerified(src,version);
                     Check(NativeHost.VerifyHost(NativeHost.Host,false)==version,"Host refresh failed.");

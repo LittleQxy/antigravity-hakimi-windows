@@ -27,6 +27,7 @@ namespace HakimiDesktop
                             RecoverIfNeeded();
                             string configured = sourceOverride ?? NativeHost.ReadOrigin();
                             if (IsCache(configured)) OfficialSource.Acquire(false, delegate(string note) { });
+                            else if (!String.IsNullOrWhiteSpace(configured)) NativeHost.EnsureSourceEvidence(configured);
                             Inspect(r, false, sourceOverride);
                             if (r.state == "updateAvailable") {
                                 RefreshVerified(r.sourceDir, Version.Parse(r.sourceVersion));
@@ -88,9 +89,10 @@ namespace HakimiDesktop
             if (NativeHost.Exists(Work)) {
                 r.state = "recoveryPending"; r.message = "正在同步，或上次同步尚未完成。"; return;
             }
-            Version running = NativeHost.VerifyHost(NativeHost.Host, false);
+            var hostProof=NativeHost.InspectEvidence(NativeHost.Host,false,doctor);
+            Version running=hostProof.Version;
             r.installedVersion = running.ToString();
-            if (doctor) r.doctor["hostSigner"] = "Google LLC";
+            if (doctor) ReportTrust(r,"host",hostProof);
             string source = sourceOverride ?? NativeHost.ReadOrigin();
             r.sourceDir = source;
             if (!String.IsNullOrWhiteSpace(source)) NativeHost.LocalSource(source);
@@ -107,7 +109,17 @@ namespace HakimiDesktop
                 r.state = "sourceMissing"; r.message = "原官方程序目录不存在。"; return;
             }
             NativeHost.Disjoint(source, NativeHost.Root);
-            Version next = NativeHost.VerifyHost(source, true);
+            NativeHost.HostEvidence sourceProof;
+            try { sourceProof=NativeHost.InspectEvidence(source,true,doctor); }
+            catch (NativeHost.MissingPayloadEvidence) {
+                Version candidate=NativeHost.HostVersion(source);
+                if (!checkOnline || candidate<=running) throw;
+                r.sourceVersion=candidate.ToString(); r.state="updateAvailable"; r.ok=true;
+                r.message="候选版本尚需获取对应的 Google 签名安装包，完整验证后才会同步。";
+                if (doctor) r.doctor["sourceTrust"]="awaitingSignedInstaller";
+                return;
+            }
+            Version next=sourceProof.Version;
             if (checkOnline && IsCache(source)) {
                 try {
                     Version remote=OfficialSource.LatestVersion();
@@ -116,10 +128,18 @@ namespace HakimiDesktop
                     if (doctor) r.doctor["officialFeedStatus"] = e.Message;
                 }
             }
-            if (doctor) r.doctor["sourceSigner"] = "Google LLC";
+            if (doctor) ReportTrust(r,"source",sourceProof);
             r.sourceVersion = next.ToString(); r.ok = true;
             r.state = next > running ? "updateAvailable" : next < running ? "localAhead" : "upToDate";
             r.message = next > running ? "可同步官方桌面程序。" : next < running ? "副本版本较高。" : "版本一致。";
+        }
+
+        private static void ReportTrust(ReleaseState r,string prefix,NativeHost.HostEvidence proof)
+        {
+            r.doctor[prefix+"Signer"]=proof.FromSignedPayload?null:"Google LLC";
+            r.doctor[prefix+"Trust"]=proof.FromSignedPayload?"googleSignedInstallerPayload":"googleSignedExecutable";
+            r.doctor[prefix+"CarrierSigner"]=proof.FromSignedPayload?"Google LLC":null;
+            r.doctor[prefix+"CarrierPath"]=proof.Carrier;
         }
 
         private static void RequireClosed()

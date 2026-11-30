@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
@@ -240,6 +242,107 @@ namespace HakimiDesktop
             }
         }
 
+        private static readonly object EvidenceGate = new object();
+        private static readonly Dictionary<string,IDictionary<string,string>> Catalogs =
+            new Dictionary<string,IDictionary<string,string>>(StringComparer.OrdinalIgnoreCase);
+
+        internal static string CarrierPath(Version version)
+        {
+            if (version == null || version.Build < 0) throw new InvalidDataException("底包版本无效。");
+            return Path.Combine(Root, "carriers", Architecture() + "-" + version.ToString(3), "google-setup.exe");
+        }
+
+        private static IDictionary<string,string> CatalogFromPristine(string host, Version version)
+        {
+            if (NativeHost.HostVersion(host) != version || !File.Exists(Path.Combine(host, "resources", "app-update.yml")))
+                throw new InvalidDataException("已签名 Google 安装包中的应用版本或资源布局不匹配。");
+            var set = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            string prefix = Path.GetFullPath(host).TrimEnd('\\') + "\\";
+            foreach (string file in NativeHost.Entries(host))
+                if (File.Exists(file)) set.Add(file.Substring(prefix.Length).Replace('/', '\\'), NativeHost.Digest(file));
+            if (!set.ContainsKey("Antigravity.exe") || !set.ContainsKey(@"resources\app.asar")) throw new InvalidDataException("底包文件目录不完整。");
+            return new ReadOnlyDictionary<string,string>(set);
+        }
+
+        private static void SaveCarrier(Manifest m, string installer, string host)
+        {
+            var version = new Version(m.version + ".0");
+            string path = CarrierPath(version), dir = Path.GetDirectoryName(path);
+            NativeHost.Plain(dir);
+            // Never overwrite or dispose of the evidence for an existing installed version.
+            if (Directory.Exists(dir)) {
+                NativeHost.Owned(dir);
+                CheckInstaller(path, m);
+            } else {
+                Directory.CreateDirectory(Path.GetDirectoryName(dir));
+                string candidate = dir + ".new-" + Guid.NewGuid().ToString("N");
+                NativeHost.FreshOwned(candidate);
+                try {
+                    string copy = Path.Combine(candidate, "google-setup.exe");
+                    File.Copy(installer, copy); CheckInstaller(copy, m);
+                    NativeHost.WriteNew(Path.Combine(candidate, "manifest.json"), new JavaScriptSerializer().Serialize(m));
+                    Directory.Move(candidate, dir);
+                } finally { if (Directory.Exists(candidate)) NativeHost.RemoveOwned(candidate); }
+            }
+            var catalog = CatalogFromPristine(host, version);
+            lock (EvidenceGate) Catalogs[version.ToString(3)] = catalog;
+        }
+
+        internal static void EnsureEvidenceForLocal(Version version)
+        {
+            string stored = CarrierPath(version);
+            if (File.Exists(stored)) return;
+            Manifest current = FetchManifest();
+            if (current.version != version.ToString(3))
+                throw new IOException("该本机版本缺少同版的 Google 签名底包。请选择官方下载来源或已验证的同版离线缓存。");
+            Acquire(false, null);
+            if (!File.Exists(stored)) throw new IOException("获取的签名底包和本机版本不一致。");
+        }
+
+        internal static IDictionary<string,string> GetPayloadCatalog(Version version)
+        {
+            lock (EvidenceGate) {
+                IDictionary<string,string> known;
+                string key = version.ToString(3);
+                if (Catalogs.TryGetValue(key, out known)) return known;
+                string installer = CarrierPath(version), dir = Path.GetDirectoryName(installer);
+                if (!Directory.Exists(dir) || !File.Exists(installer)) throw new FileNotFoundException("缺少该版本的 Google 签名底包校验依据，请用原生安装器修复。", installer);
+                NativeHost.Owned(dir);
+                string metadata = Path.Combine(dir, "manifest.json");
+                NativeHost.Plain(metadata);
+                if (!File.Exists(metadata) || new FileInfo(metadata).Length > 65536) throw new InvalidDataException("签名底包清单无效。");
+                var m = new JavaScriptSerializer().Deserialize<Manifest>(File.ReadAllText(metadata));
+                Validate(m); if (m.version != key) throw new InvalidDataException("底包来源版本不匹配。");
+                string temp = Path.Combine(Path.GetTempPath(), "hakimi-verify-" + Guid.NewGuid().ToString("N"));
+                NativeHost.FreshOwned(temp);
+                try {
+                    string archive = Path.Combine(temp, "desktop.7z"), host = Path.Combine(temp, "app");
+                    // Keep the exact signed carrier locked for both signature verification and extraction.
+                    using (var hold = new FileStream(installer, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                        CheckInstaller(installer,m); ExtractEmbeddedArchive(installer,archive,CancellationToken.None);
+                    }
+                    Unpack(archive,host,CancellationToken.None);
+                    known = CatalogFromPristine(host,version); Catalogs[key] = known;
+                    return known;
+                } finally { NativeHost.RemoveOwned(temp); }
+            }
+        }
+
+        private static void PruneCarriers(Version previous, Version current)
+        {
+            // Keep rollback and installed versions even if separately launched tools still use them.
+            string root = Path.GetDirectoryName(Path.GetDirectoryName(CarrierPath(current)));
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current.ToString(3) };
+            if (previous != null) keep.Add(previous.ToString(3));
+            try { if (NativeHost.Layout(NativeHost.Host)) keep.Add(NativeHost.HostVersion(NativeHost.Host).ToString(3)); }
+            catch (IOException) { return; }
+            foreach (string dir in Directory.GetDirectories(root, Architecture() + "-*")) {
+                string name = Path.GetFileName(dir).Substring(Architecture().Length + 1);
+                if (!Regex.IsMatch(name, @"^\d+\.\d+\.\d+$") || keep.Contains(name)) continue;
+                try { NativeHost.RemoveOwned(dir); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+
         internal static string Acquire(bool offline, Action<string> progress)
         {
             return Prepare(offline, progress ?? delegate { }, CancellationToken.None);
@@ -294,10 +397,11 @@ namespace HakimiDesktop
                         cancel.ThrowIfCancellationRequested();
                         progress("正在解开并验证 Google 签名的桌面程序…");
                         string payload = Path.Combine(stage, "desktop.7z"), host = Path.Combine(stage, "host");
-                        ExtractEmbeddedArchive(installer, payload, cancel);
+                        using (var hold = new FileStream(installer, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                            CheckInstaller(installer,m); ExtractEmbeddedArchive(installer, payload, cancel);
+                        }
                         Unpack(payload, host, cancel);
-                        if (NativeHost.VerifyHost(host, true) != new Version(m.version + ".0")) throw new InvalidDataException("解包后的桌面版本与清单不符。");
-                        foreach (string file in NativeHost.Entries(host)) { cancel.ThrowIfCancellationRequested(); }
+                        SaveCarrier(m, installer, host);
                         File.Delete(payload);
                         NativeHost.WriteNew(Path.Combine(stage, "manifest.json"), new JavaScriptSerializer().Serialize(m));
                         cancel.ThrowIfCancellationRequested();
@@ -305,6 +409,7 @@ namespace HakimiDesktop
                         try { Directory.Move(stage, Current); }
                         catch { if (!Directory.Exists(Current) && Directory.Exists(old)) Directory.Move(old, Current); throw; }
                         if (Directory.Exists(old)) NativeHost.RemoveOwned(old);
+                        PruneCarriers(cached == null ? null : new Version(cached.version), new Version(m.version));
                         return CachedHost;
                     } finally { if (Directory.Exists(stage)) NativeHost.RemoveOwned(stage); }
                 } finally { cacheLock.ReleaseMutex(); }

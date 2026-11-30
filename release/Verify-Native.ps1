@@ -48,19 +48,32 @@ try {
     # Rehydrate from the authenticated installer cache, without consulting the release feed again.
     Invoke-Native $setup @('--offline','--quiet')
     $state = (Invoke-Native $setup @('--doctor','--quiet')) | ConvertFrom-Json
-    if (!$state.ok -or $state.doctor.hostSigner -ne 'Google LLC' -or $state.doctor.sourceSigner -ne 'Google LLC' -or
-        $state.doctor.privateVendorUpdateManifestPresent -or !$state.doctor.bundledPluginPresent) {
+    if (!$state.ok -or $state.doctor.privateVendorUpdateManifestPresent -or !$state.doctor.bundledPluginPresent) {
         throw ('Native doctor failed: ' + ($state | ConvertTo-Json -Depth 4 -Compress))
     }
     $exe = Join-Path $root 'host\Antigravity.exe'
-    $installedSig = Get-AuthenticodeSignature -LiteralPath $exe
-    if ($installedSig.Status -ne 'Valid' -or $installedSig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC') { throw 'Signed Google host mismatch.' }
     $source = Join-Path $state.sourceDir 'Antigravity.exe'
-    if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $source).Hash) { throw 'Google executable changed during installation.' }
+    foreach ($item in @(@{prefix='host';image=$exe},@{prefix='source';image=$source})) {
+        $prefix = $item.prefix
+        $signature = Get-AuthenticodeSignature -LiteralPath $item.image
+        $trust = $state.doctor.($prefix+'Trust')
+        if ($trust -eq 'googleSignedExecutable') {
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC' -or
+                $state.doctor.($prefix+'Signer') -ne 'Google LLC') { throw "Invalid embedded signature for $prefix." }
+        } elseif ($trust -eq 'googleSignedInstallerPayload') {
+            if ($signature.Status -ne 'NotSigned' -or $state.doctor.($prefix+'Signer') -or
+                $state.doctor.($prefix+'CarrierSigner') -ne 'Google LLC') { throw "Unexpected unsigned payload status for $prefix." }
+            $carrierSignature = Get-AuthenticodeSignature -LiteralPath $state.doctor.($prefix+'CarrierPath')
+            if ($carrierSignature.Status -ne 'Valid' -or $carrierSignature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC') {
+                throw "Invalid independent Google carrier signature check for $prefix."
+            }
+        } else { throw "Missing native official trust evidence for $prefix." }
+    }
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $source).Hash) { throw 'Official desktop image changed during installation.' }
     Test-HakimiHostIntegration -Launcher (Join-Path $root 'Hakimi.exe') -PrivateHost (Join-Path $root 'host') -SourceDir $state.sourceDir
     $reg = Get-ItemProperty -LiteralPath $arp
     if ($reg.DisplayVersion -ne $expected -or $reg.UninstallString -notmatch 'HakimiSetup\.exe" --uninstall$') { throw 'Native ARP registration incorrect.' }
-    foreach ($run in @('upgrade','lifecycle')) { Invoke-Native $harness @($run,$pkg) }
+    foreach ($run in @('upgrade','lifecycle','integrity')) { Invoke-Native $harness @($run,$pkg) }
     Invoke-Native $harness @('crash',$pkg) 73
     Invoke-Native $harness @('recover',$pkg)
     # Exercise the installed executable's self-removal relay, as used by Add/Remove Programs.
