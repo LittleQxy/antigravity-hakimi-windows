@@ -26,6 +26,9 @@ namespace HakimiDesktop
         public string modelId { get; set; }
         public string effort { get; set; }
         public double medianTps { get; set; }
+        public double? medianTtft { get; set; }
+        public double? medianDuration { get; set; }
+        public int ttftCount { get; set; }
         public int count { get; set; }
         public int desktop { get; set; }
         public int cli { get; set; }
@@ -40,6 +43,8 @@ namespace HakimiDesktop
         public double? hitRate { get; set; }
         public long? uncachedTokens { get; set; }
         public long? cachedTokens { get; set; }
+        public long? estimatedContext { get; set; }
+        public long? contextLimit { get; set; }
     }
 
     public class CliStatusSnapshot
@@ -73,6 +78,11 @@ namespace HakimiDesktop
         private readonly ListView quota = new ListView();
         private readonly Timer expiry = new Timer();
         private readonly Timer cliPoll = new Timer { Interval = 12000 };
+        private readonly Timer historyPoll = new Timer { Interval = 12000 };
+        private readonly Dictionary<string, FileSystemWatcher> watchers = new Dictionary<string, FileSystemWatcher>(StringComparer.OrdinalIgnoreCase);
+        private int historyDirty, watchFailed;
+        private bool historyLoaded;
+        internal event EventHandler HistoryChanged;
         private Form owner;
         private Process reader;
         private int cliEpoch;
@@ -85,12 +95,13 @@ namespace HakimiDesktop
             AddPage("热力图与缓存", cache, heat);
             AddPage("模型速度", speedNote, speeds);
             AddPage("CLI 状态与额度", cli, quota);
-            SetupTable(speeds, new string[] { "模型", "档位", "中位数 tok/s", "桌面样本", "CLI 样本" },
-                new int[] { 215, 105, 115, 90, 90 });
+            SetupTable(speeds, new string[] { "模型", "档位", "中位数 tok/s", "首 Token 秒（样本）", "耗时中位秒数", "桌面样本", "CLI 样本" },
+                new int[] { 170, 82, 95, 148, 110, 82, 82 });
             SetupTable(quota, new string[] { "CLI 额度池", "剩余", "重置时间", "状态" },
                 new int[] { 210, 150, 175, 100 });
             expiry.Tick += delegate { ShowCli(null); };
             cliPoll.Tick += delegate { ReadCliStatus(); };
+            historyPoll.Tick += delegate { CheckHistoryChanges(); };
             SelectedIndexChanged += delegate { SyncCliPolling(); };
             VisibleChanged += delegate { SyncCliPolling(); };
             ClearSnapshot();
@@ -126,6 +137,9 @@ namespace HakimiDesktop
 
         internal void ClearSnapshot()
         {
+            // A tiny filesystem callback only marks dirty. The actual reader, and only
+            // the reader, acknowledges changes when it starts the next snapshot.
+            System.Threading.Interlocked.Exchange(ref historyDirty, 0);
             heat.SetDays(null);
             speeds.Items.Clear();
             cache.Text = speedNote.Text = "等待本地用量记录。";
@@ -134,13 +148,14 @@ namespace HakimiDesktop
 
         internal void ShowSnapshot(Snapshot data)
         {
+            historyLoaded = true;
             heat.SetDays(data.daily);
             CacheSummary stats = data.cache;
             if (stats == null || !stats.hitRate.HasValue) {
                 cache.Text = "缓存命中率未知。该时段缺少同时记录未缓存输入与缓存读取的有效样本。";
             } else {
-                cache.Text = String.Format("缓存命中率 {0:0.#}%   ·   命中 {1:N0} / {2:N0} 输入 Token   ·   覆盖 {3:N0} / {4:N0} 次调用",
-                    stats.hitRate.Value, stats.cachedTokens, stats.totalInputTokens, stats.coveredCalls, data.totals.calls);
+                cache.Text = String.Format("缓存命中率 {0:0.#}%   ·   命中 {1:N0} / {2:N0} 输入 Token   ·   覆盖 {3:N0} / {4} 次调用",
+                    stats.hitRate.Value, stats.cachedTokens, stats.totalInputTokens, stats.coveredCalls, DailyHeatmap.FormatCalls(data.totals));
             }
             DesktopCacheObservation last = data.desktopCache;
             if (last == null) cache.Text += "\n最近桌面调用　所选时段没有已记录的桌面调用。";
@@ -150,6 +165,8 @@ namespace HakimiDesktop
                     level, FormatTime(last.at), last.model ?? "模型未知", Percent(last.hitRate), last.label,
                     last.uncachedTokens.HasValue ? last.uncachedTokens.Value.ToString("N0") : "未知",
                     last.cachedTokens.HasValue ? last.cachedTokens.Value.ToString("N0") : "未知");
+                if (last.estimatedContext.HasValue) cache.Text += "　当次启动时估算上下文 " + last.estimatedContext.Value.ToString("N0") +
+                    (last.contextLimit.HasValue ? " / " + last.contextLimit.Value.ToString("N0") : "") + " Token";
             }
             speeds.BeginUpdate();
             try {
@@ -157,6 +174,8 @@ namespace HakimiDesktop
                 if (data.speedGroups != null) foreach (var group in data.speedGroups) {
                     var item = new ListViewItem(new string[] {
                         group.model, group.effort ?? "未记录", group.medianTps.ToString("0.#"),
+                        group.medianTtft.HasValue ? group.medianTtft.Value.ToString("0.##") + " (" + group.ttftCount + ")" : "—",
+                        group.medianDuration.HasValue ? group.medianDuration.Value.ToString("0.##") : "—",
                         group.desktop.ToString("N0"), group.cli.ToString("N0")
                     });
                     item.ToolTipText = group.modelId;
@@ -189,6 +208,8 @@ namespace HakimiDesktop
                 owner = null;
             }
             StopCliPolling();
+            historyPoll.Stop();
+            CloseWatchers();
             base.OnHandleDestroyed(e);
         }
 
@@ -203,11 +224,70 @@ namespace HakimiDesktop
 
         private void SyncCliPolling()
         {
+            SyncHistoryPolling();
             if (!CanPollCli()) { StopCliPolling(); return; }
             if (polling) return;
             polling = true;
             cliPoll.Start();
             ReadCliStatus();
+        }
+
+        private void Track(string directory, string filter, bool recursive)
+        {
+            string key = directory + "|" + filter;
+            if (watchers.ContainsKey(key) || !Directory.Exists(directory)) return;
+            FileSystemWatcher watcher = null;
+            try {
+                watcher = new FileSystemWatcher(directory, filter) { IncludeSubdirectories = recursive,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size };
+                FileSystemEventHandler mark = delegate { System.Threading.Interlocked.Exchange(ref historyDirty, 1); };
+                watcher.Created += mark; watcher.Changed += mark; watcher.Deleted += mark;
+                watcher.Renamed += delegate { System.Threading.Interlocked.Exchange(ref historyDirty, 1); };
+                watcher.Error += delegate { System.Threading.Interlocked.Exchange(ref watchFailed, 1); };
+                watcher.EnableRaisingEvents = true;
+                watchers.Add(key, watcher);
+                if (historyLoaded) System.Threading.Interlocked.Exchange(ref historyDirty, 1);
+            } catch (Exception error) {
+                if (watcher != null) watcher.Dispose();
+                if (!(error is IOException || error is UnauthorizedAccessException || error is ArgumentException ||
+                      error is System.ComponentModel.Win32Exception)) throw;
+            }
+        }
+
+        private void CloseWatchers()
+        {
+            foreach (var watcher in watchers.Values) watcher.Dispose();
+            watchers.Clear();
+        }
+
+        private void CheckHistoryChanges()
+        {
+            if (owner == null || !Visible || !owner.Visible || owner.WindowState == FormWindowState.Minimized || SelectedIndex == 3) return;
+            if (System.Threading.Interlocked.Exchange(ref watchFailed, 0) != 0) {
+                CloseWatchers(); System.Threading.Interlocked.Exchange(ref historyDirty, 1);
+            }
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string desktop = Environment.GetEnvironmentVariable("AG_DIR");
+            string cliRoot = Environment.GetEnvironmentVariable("AG_CLI_DIR");
+            if (String.IsNullOrWhiteSpace(desktop)) desktop = Path.Combine(home, ".gemini", "antigravity");
+            if (String.IsNullOrWhiteSpace(cliRoot)) cliRoot = Path.Combine(home, ".gemini", "antigravity-cli");
+            Track(Path.Combine(desktop, "brain"), "transcript.jsonl", true);
+            Track(Path.Combine(cliRoot, "brain"), "transcript.jsonl", true);
+            Track(desktop, "token_usage_archive_v*.json", false);
+            var handler = HistoryChanged;
+            if (historyLoaded && System.Threading.Volatile.Read(ref historyDirty) != 0 && handler != null)
+                handler(this, EventArgs.Empty);
+        }
+
+        private void SyncHistoryPolling()
+        {
+            bool visible = owner != null && IsHandleCreated && !Disposing && !IsDisposed && Visible &&
+                owner.Visible && owner.WindowState != FormWindowState.Minimized && SelectedIndex != 3;
+            if (!visible) historyPoll.Stop();
+            else if (!historyPoll.Enabled) {
+                historyPoll.Start();
+                CheckHistoryChanges();
+            }
         }
 
         private static void StopProcess(Process child)
@@ -308,6 +388,9 @@ namespace HakimiDesktop
         {
             if (disposing) {
                 StopCliPolling();
+                historyPoll.Stop();
+                CloseWatchers();
+                historyPoll.Dispose();
                 cliPoll.Dispose();
                 expiry.Dispose();
             }
@@ -364,10 +447,16 @@ namespace HakimiDesktop
             if (target != viewport) AutoScrollPosition = new Point(target, -AutoScrollPosition.Y);
         }
 
+        internal static string FormatCalls(Usage day)
+        {
+            if (day.unknownCalls && day.calls == 0) return "未知";
+            return (day.unknownCalls ? "≥ " : "") + day.calls.ToString("N0");
+        }
+
         private string Description(int index)
         {
             Usage day = days[index];
-            return day.date + (day.calls > 0 ? String.Format("    {0:N0} Token    {1:N0} 次调用", day.total, day.calls) : "    没有已记录的调用");
+            return day.date + (day.total > 0 ? String.Format("    {0:N0} Token    {1} 次调用", day.total, FormatCalls(day)) : "    没有已记录的调用");
         }
 
         protected override void OnPaint(PaintEventArgs e)

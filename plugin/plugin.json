@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "hakimi-usage",
   "displayName": "哈基米用量面板",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "在侧面板查看本机桌面端和 CLI 的每日 Token 热力图、缓存命中率、最近一次生成速度及各模型档位的速度中位数。"
 }

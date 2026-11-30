@@ -57,14 +57,14 @@ function collect(input, at) {
   };
 }
 
-function recentFiles(dir, at, prune = false) {
+function recentFiles(dir, at, pruneSession = null) {
   const entries = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const match = filePattern.exec(entry.name);
     if (!entry.isFile() || !match) continue;
     const slot = Number(match[1]);
-    if (slot + intervalMs + ttlMs <= at) {
-      if (prune) {
+    if (slot + intervalMs + ttlMs <= at || (match[2] === pruneSession && slot + intervalMs < at)) {
+      if (pruneSession) {
         try { fs.unlinkSync(path.join(dir, entry.name)); } catch { /* Another CLI may have pruned it. */ }
       }
     } else if (slot <= at && entry.name.endsWith('.json')) {
@@ -76,10 +76,10 @@ function recentFiles(dir, at, prune = false) {
 
 function persist(dir, session, snapshot, at) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const slot = at - at % intervalMs;
   const key = createHash('sha256').update(session).digest('hex').slice(0, 32);
-  const target = path.join(dir, slot + '-' + key + '.json');
-  if (fs.existsSync(target)) return;
+  // An older callback finishing late cannot replace a newer report. Legacy 10-second
+  // bucket filenames remain readable until they expire.
+  const target = path.join(dir, at + '-' + key + '.json');
   const tmp = target + '.' + randomUUID() + '.tmp';
   try {
     fs.writeFileSync(tmp, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
@@ -88,7 +88,7 @@ function persist(dir, session, snapshot, at) {
   } finally {
     try { fs.unlinkSync(tmp); } catch { /* Normal after a successful rename. */ }
   }
-  recentFiles(dir, at, true);
+  recentFiles(dir, at, key);
 }
 
 function readCliStatus() {

@@ -4,7 +4,7 @@ async function snapshot(argument) {
   if (argument === '--cli-status') return require('./cli-status.cjs').readCliStatus();
   const { readUsage, maxDays } = require('./data.cjs');
   const days = Number(argument);
-  if (!Number.isInteger(days) || days < 1 || days > maxDays) throw new Error('统计范围应为 1 至 ' + maxDays + ' 天。');
+  if (!Number.isInteger(days) || days < 0 || days > maxDays) throw new Error('统计范围应为 0 至 ' + maxDays + ' 天。');
   return readUsage({ days });
 }
 

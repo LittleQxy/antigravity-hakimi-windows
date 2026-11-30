@@ -3,7 +3,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
-const { readUsage, maxDays } = require('./data.cjs');
+const { readUsage, maxDays, historyRoots, invalidateHistory } = require('./data.cjs');
+const { watch } = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const { readCliStatus } = require('./cli-status.cjs');
 const manifest = require('./plugin.json');
 
@@ -12,7 +14,7 @@ const resource = { uri: 'ui://hakimi-usage/dashboard.html', name: '哈基米用�
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const inputSchema = {
   type: 'object',
-  properties: { days: { type: 'integer', minimum: 1, maximum: maxDays, default: 7, description: '包含今天的本地日历天数' } },
+  properties: { days: { type: 'integer', minimum: 0, maximum: maxDays, default: 7, description: '包含今天的本地日历天数，0 为全部已知历史' } },
   additionalProperties: false
 };
 const annotations = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -34,6 +36,39 @@ const cliTool = {
   name: 'read_cli_status', title: '读取 CLI 状态', description: '读取仍有效的本地 CLI 状态栏上报。',
   inputSchema: showTool.inputSchema, annotations, _meta: { ui: { visibility: ['app'] } }
 };
+const revisionTool = { ...cliTool, name: 'history_revision', title: '检查用量变化', description: '查询本地用量归档的变更标记。' };
+const watchEpoch = randomUUID();
+const watchers = new Map();
+let revision = 0, watchExpiry;
+function changed() { revision++; invalidateHistory(); }
+
+function historyRevision() {
+  const roots = historyRoots();
+  const specs = [[roots.desktop, false], [path.join(roots.desktop, 'brain'), true], [path.join(roots.cli, 'brain'), true]];
+  for (const [dir, recursive] of specs) {
+    if (watchers.has(dir)) continue;
+    try {
+      const watcher = watch(dir, { recursive, persistent: false }, (event, name) => {
+        const file = name ? String(name) : '';
+        const matches = recursive ? path.basename(file).toLowerCase() === 'transcript.jsonl' ||
+          (event === 'rename' && file && path.dirname(file) === '.') :
+          /^token_usage_archive_v[12](?:\.bak)?\.json$/i.test(file);
+        if (!name || matches) changed();
+      });
+      watchers.set(dir, watcher);
+      watcher.on('error', () => { watcher.close(); watchers.delete(dir); changed(); });
+      changed(); // A missing source appeared, or monitoring resumed.
+    } catch { /* A future visible poll retries absent/unavailable sources. */ }
+  }
+  clearTimeout(watchExpiry);
+  watchExpiry = setTimeout(() => {
+    for (const watcher of watchers.values()) watcher.close();
+    watchers.clear();
+    changed();
+  }, 45000);
+  watchExpiry.unref();
+  return watchEpoch + ':' + revision;
+}
 let panelSupported = false;
 let initialized = false;
 
@@ -59,7 +94,7 @@ async function handle(method, params) {
       };
     }
     case 'ping': return {};
-    case 'tools/list': return { tools: panelSupported ? [showTool, readTool, cliTool] : [] };
+    case 'tools/list': return { tools: panelSupported ? [showTool, readTool, cliTool, revisionTool] : [] };
     case 'resources/list': return { resources: panelSupported ? [resource] : [] };
     case 'resources/templates/list': return { resourceTemplates: [] };
     case 'resources/read': {
@@ -71,6 +106,9 @@ async function handle(method, params) {
       if (!panelSupported) throw rpcError(-32602, '此工具需要 Antigravity 侧面板');
       if (params.name === showTool.name) {
         return { content: [{ type: 'text', text: '请在侧面板内选择“读取本地用量”。' }] };
+      }
+      if (params.name === revisionTool.name) {
+        return { content: [{ type: 'text', text: '已检查本地用量归档。' }], _meta: { 'hakimi-usage/revision': historyRevision() } };
       }
       if (params.name === cliTool.name) {
         const args = params.arguments;
@@ -85,9 +123,11 @@ async function handle(method, params) {
         throw rpcError(-32602, '只支持 days 参数');
       }
       const days = args.days === undefined ? 7 : args.days;
-      if (!Number.isInteger(days) || days < 1 || days > maxDays) throw rpcError(-32602, 'days 须为 1 至 ' + maxDays + ' 的整数');
+      if (!Number.isInteger(days) || days < 0 || days > maxDays) throw rpcError(-32602, 'days 须为 0 至 ' + maxDays + ' 的整数');
       try {
+        const before = historyRevision();
         const snapshot = await readUsage({ days });
+        snapshot.historyRevision = before;
         return { content: [{ type: 'text', text: '本地统计已就绪。' }], _meta: { 'hakimi-usage/snapshot': snapshot } };
       } catch {
         return { content: [{ type: 'text', text: '读取本地用量记录失败，请检查目录读取权限后刷新。' }], isError: true };

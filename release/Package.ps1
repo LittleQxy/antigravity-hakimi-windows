@@ -13,7 +13,8 @@ if ($Repository -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9._-]{1,100}$
 $plugin = [IO.File]::ReadAllText((Join-Path $root 'plugin\plugin.json')) | ConvertFrom-Json
 if ($plugin.version -cne $version) { throw 'Plugin version does not match VERSION.' }
 $files = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'Release.Files.psd1')
-$names = @($files.Installer + $files.Sources + $files.Runtime)
+$runtime = @([IO.File]::ReadAllLines((Join-Path $root 'runtime-files.txt')) | Where-Object { $_.Trim() })
+$names = @($files.Installer + $files.Sources + $runtime)
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 $archiveName = "Hakimi-Windows-$version.zip"
 $archive = Join-Path $dest $archiveName
@@ -32,7 +33,7 @@ try {
     }
     & (Join-Path $root 'Build-Launcher.ps1') -OutputPath (Join-Path $stage 'Hakimi.exe')
     [IO.File]::WriteAllText((Join-Path $stage 'release-repository.txt'), $Repository + [char]10)
-    $names = @($names + 'Hakimi.exe' + 'release-repository.txt' | Sort-Object)
+    $names = @($names + 'Hakimi.exe' + 'HakimiSetup.exe' + 'release-repository.txt' | Sort-Object)
     $hashes = @(foreach ($name in $names) {
         '{0}  {1}' -f (Get-FileHash -LiteralPath (Join-Path $stage $name)).Hash.ToLowerInvariant(), $name
     })

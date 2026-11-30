@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("哈基米")]
 [assembly: System.Reflection.AssemblyProduct("Hakimi Desktop")]
-[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.4.0.0")]
 
 namespace HakimiDesktop
 {
@@ -33,7 +33,10 @@ namespace HakimiDesktop
             Application.SetCompatibleTextRenderingDefault(false);
             SetCurrentProcessExplicitAppUserModelID("Hakimi.Desktop");
             try {
-                if (args.Length == 1 && args[0] == "--dashboard") {
+                if (NativeSetup.IsSetupInvocation(args)) return NativeSetup.Run(args);
+                if (args.Length == 1 && args[0] == "--sign-in") {
+                    OpenSignIn();
+                } else if (args.Length == 1 && args[0] == "--dashboard") {
                     Application.Run(new UsageWindow());
                 } else if (args.Length == 1 && args[0] == "--maintenance") {
                     Application.Run(new MaintenanceWindow());
@@ -56,64 +59,100 @@ namespace HakimiDesktop
             }
         }
 
+        internal static ProcessStartInfo DesktopStartInfo(string hostDirectory, string profile)
+        {
+            // Google receives shell callbacks directly. An explicit profile is only used for a private chat launch.
+            var start = new ProcessStartInfo(Path.Combine(hostDirectory, "Antigravity.exe"));
+            start.UseShellExecute = false;
+            start.WorkingDirectory = hostDirectory;
+            if (profile != null) start.Arguments = "\"--user-data-dir=" + profile + "\"";
+            return start;
+        }
+
         private static Process LaunchWhenReady()
         {
-            string sid;
-            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent()) sid = identity.User.Value;
-            using (var installer = new System.Threading.Mutex(false, @"Global\" + Appearance.Owner + "-" + sid)) {
-                bool held;
-                try { held = installer.WaitOne(10000); }
-                catch (System.Threading.AbandonedMutexException) { held = true; }
-                if (!held) throw new IOException("安装或维护正在进行，请稍后再打开哈基米。");
-                try { return OpenChat(); }
-                finally { installer.ReleaseMutex(); }
+            Process request;
+            using (NativeHost.MutationLock()) {
+                if (!NativeHost.Layout(NativeHost.Host)) throw new FileNotFoundException("桌面副本不完整，请重新运行 HakimiSetup.exe。");
+                Directory.CreateDirectory(NativeHost.Profile);
+                request = Process.Start(DesktopStartInfo(NativeHost.Host, NativeHost.Profile));
+                if (request == null) throw new IOException("桌面程序未启动。");
+                // Process.Start has created the process before the writer lock is released.
             }
-        }
-
-        private static Process OpenChat()
-        {
-            string host = Path.Combine(InstallDir, "host");
-            string executable = Path.Combine(host, "Antigravity.exe");
-            if (!File.Exists(executable) || !File.Exists(Path.Combine(host, "resources", "app.asar")))
-                throw new FileNotFoundException("哈基米的桌面程序文件不完整。请重新运行安装器。");
-
-            string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "HakimiDesktop", "Profile");
-            Directory.CreateDirectory(profile);
-            ProcessStartInfo start = new ProcessStartInfo(executable, "\"--user-data-dir=" + profile + "\"");
-            start.UseShellExecute = false;
-            start.WorkingDirectory = host;
-            Process process = Process.Start(start);
-            if (process == null) throw new InvalidOperationException("桌面程序未启动。");
-            if (!process.WaitForExit(1700)) return process;
-            process.Dispose();
-            // A second launch may hand off to an existing private instance and then exit.
-            Process existing = FindPrivateHost(executable, true);
-            if (existing != null) return existing;
-            if (PrivateHostRunning(executable)) return null;
-            throw new InvalidOperationException("桌面副本已退出，未发现从哈基米目录运行的实例。请检查版本或重新安装。");
-        }
-
-        internal static bool PrivateHostRunning(string executable)
-        {
-            using (Process process = FindPrivateHost(executable, false)) return process != null;
-        }
-
-        private static Process FindPrivateHost(string executable, bool needsWindow)
-        {
-            Process found = null;
-            foreach (Process candidate in Process.GetProcessesByName("Antigravity")) {
-                try {
-                    if (found == null && (!needsWindow || candidate.MainWindowHandle != IntPtr.Zero)
-                        && String.Equals(candidate.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase)) found = candidate;
-                } catch (InvalidOperationException) {
-                    // A short-lived helper may already have exited.
-                } catch (System.ComponentModel.Win32Exception) {
-                    // Another Windows user may own this process.
+            bool retained = false;
+            try {
+                var clock = Stopwatch.StartNew();
+                long lastLookup = -2000;
+                while (clock.ElapsedMilliseconds < 60000) {
+                    request.Refresh();
+                    if (!request.HasExited && request.MainWindowHandle != IntPtr.Zero) { retained = true; return request; }
+                    if (clock.ElapsedMilliseconds - lastLookup >= 1500) {
+                        var existing = FindPrivateWindow();
+                        if (existing != null) return existing;
+                        lastLookup = clock.ElapsedMilliseconds;
+                        if (request.HasExited && !NativeHost.AnyRunning(NativeHost.Host) && clock.ElapsedMilliseconds > 3500) break;
+                    }
+                    System.Threading.Thread.Sleep(180);
                 }
-                if (!Object.ReferenceEquals(candidate, found)) candidate.Dispose();
+                throw new IOException("未发现使用哈基米资料目录的聊天窗口。请先打开隐藏的桌面窗口，或从开始菜单检查版本与诊断。");
+            } finally { if (!retained) request.Dispose(); }
+        }
+
+        internal static int[] PrivateProfilePids()
+        {
+            // Select only ProcessId. Never read or persist a command line or a shell callback URL.
+            string profile = NativeHost.Profile.Replace(@"\", @"\\").Replace("'", @"\'").Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]");
+            string query = "SELECT ProcessId FROM Win32_Process WHERE Name='Antigravity.exe' AND CommandLine LIKE '%--user-data-dir=" +
+                profile + "\"%' AND NOT (CommandLine LIKE '%--type=%')";
+            var ids = new List<int>();
+            using (var lookup = new System.Management.ManagementObjectSearcher(query))
+            using (var rows = lookup.Get())
+                foreach (System.Management.ManagementObject row in rows) using (row) ids.Add(Convert.ToInt32(row["ProcessId"]));
+            return ids.ToArray();
+        }
+
+        private static Process FindPrivateWindow()
+        {
+            string image = Path.Combine(NativeHost.Host, "Antigravity.exe");
+            try {
+                foreach (int pid in PrivateProfilePids()) {
+                    Process candidate = null;
+                    try {
+                        candidate = Process.GetProcessById(pid);
+                        if (candidate.MainWindowHandle == IntPtr.Zero || !String.Equals(candidate.MainModule.FileName, image,
+                            StringComparison.OrdinalIgnoreCase)) continue;
+                        var result = candidate; candidate = null; return result;
+                    } catch (ArgumentException) { } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
+                    finally { if (candidate != null) candidate.Dispose(); }
+                }
+            } catch (System.Management.ManagementException) { } catch (UnauthorizedAccessException) { }
+            return null;
+        }
+
+        internal static string SignInHost(string origin)
+        {
+            try {
+                if (!String.IsNullOrWhiteSpace(origin) && !String.Equals(Path.GetFullPath(origin).TrimEnd('\\'),
+                    OfficialSource.CachedHost.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) {
+                    NativeHost.LocalSource(origin);
+                    NativeHost.VerifyHost(origin, true); return origin;
+                }
+            } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (ArgumentException) { } catch (NotSupportedException) { }
+            NativeHost.VerifyHost(NativeHost.Host, false);
+            return NativeHost.Host;
+        }
+
+        internal static void OpenSignIn()
+        {
+            if (MessageBox.Show("在 Google 的默认资料窗口完成登录，再回到独立哈基米窗口。浏览器回跳会直接交给 Google。继续吗？",
+                "哈基米 · 官方登录", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+            using (NativeHost.MutationLock()) {
+                string origin = null;
+                try { origin = NativeHost.ReadOrigin(); }
+                catch (IOException) { } catch (UnauthorizedAccessException) { } catch (ArgumentException) { }
+                catch (InvalidOperationException) { } catch (FormatException) { }
+                using (Process child = Process.Start(DesktopStartInfo(SignInHost(origin), null))) { }
             }
-            return found;
         }
 
         internal static string FindNode()
@@ -168,6 +207,11 @@ namespace HakimiDesktop
                 try { controls.SetHints(!controls.HintsEnabled); hints.Checked = controls.HintsEnabled; }
                 catch (Exception error) { Notify(error.Message); }
             };
+            menu.Items.Add("在官方窗口登录…", null, delegate { Program.OpenTool("--sign-in"); });
+            menu.Items.Add("复制 /compact 命令", null, delegate {
+                try { Clipboard.SetText("/compact"); Notify("已复制 /compact，可在所需对话的输入框粘贴并发送。"); }
+                catch (Exception error) { Notify(error.Message); }
+            });
             menu.Items.Add("打开用量看板", null, delegate { ShowUsage(); });
             menu.Items.Add("模型与 Fork 快捷键…", null, delegate { controls.EditKeys(); });
             menu.Items.Add(hints);
@@ -270,6 +314,9 @@ namespace HakimiDesktop
 
     public class Usage : Counters
     {
+        public bool archive { get; set; }
+        public bool unknownCalls { get; set; }
+        public Dictionary<string, bool> partial { get; set; }
         public string date { get; set; }
         public long total { get; set; }
         public long calls { get; set; }
@@ -289,6 +336,7 @@ namespace HakimiDesktop
 
     public class Snapshot
     {
+        public int days { get; set; }
         public Usage totals { get; set; }
         public List<Usage> daily { get; set; }
         public Dictionary<string, Usage> sources { get; set; }
@@ -350,8 +398,8 @@ namespace HakimiDesktop
             bar.Dock = DockStyle.Fill;
             bar.WrapContents = false;
             period.DropDownStyle = ComboBoxStyle.DropDownList;
-            period.Width = 108;
-            period.Items.AddRange(new object[] { "今天", "最近 7 天", "最近 30 天", "最近 90 天", "最近 365 天" });
+            period.Width = 160;
+            period.Items.AddRange(new object[] { "今天", "最近 7 天", "最近 30 天", "最近 90 天", "最近 365 天", "累计（图表近365天）" });
             period.SelectedIndex = 1;
             bar.Controls.Add(period);
             ButtonStyle(refresh, "刷新", false);
@@ -391,6 +439,7 @@ namespace HakimiDesktop
                 ledger.Columns.Add(name, name == "日期" ? 135 : 120,
                     name == "日期" ? HorizontalAlignment.Left : HorizontalAlignment.Right);
             charts = new UsageCharts(ledger);
+            charts.HistoryChanged += delegate { RefreshUsage(); };
             page.Controls.Add(charts, 0, 4);
             status.AutoSize = true;
             status.Dock = DockStyle.Fill;
@@ -444,7 +493,7 @@ namespace HakimiDesktop
         private async void RefreshUsage()
         {
             if (!refresh.Enabled) return;
-            int days = (new int[] { 1, 7, 30, 90, 365 })[period.SelectedIndex];
+            int days = (new int[] { 1, 7, 30, 90, 365, 0 })[period.SelectedIndex];
             refresh.Enabled = period.Enabled = false;
             ledger.Items.Clear();
             charts.ClearSnapshot();
@@ -484,10 +533,17 @@ namespace HakimiDesktop
             }
         }
 
-        private static string Metric(long value, long known, long calls)
+        private static string Metric(Usage row, string field, long value, long known)
         {
-            if (known == 0) return "—";
-            return (known < calls ? "≥ " : "") + value.ToString("N0");
+            if (known == 0 && value == 0) return "—";
+            bool partial;
+            bool limited = (row.partial != null && row.partial.TryGetValue(field, out partial)) ? partial : known < row.calls;
+            return (limited ? "≥ " : "") + value.ToString("N0");
+        }
+
+        private static string DisplayCalls(Usage row)
+        {
+            return row.unknownCalls ? (row.calls == 0 ? "未知" : "≥ " + row.calls.ToString("N0")) : row.calls.ToString("N0");
         }
 
         private static string SourceStatus(Usage source)
@@ -499,8 +555,8 @@ namespace HakimiDesktop
 
         private void ShowSnapshot(Snapshot data)
         {
-            summary.Text = data.totals.calls == 0 ? "所选时段没有可统计的调用" :
-                "已记录 " + data.totals.total.ToString("N0") + " Token     ·     " + data.totals.calls.ToString("N0") + " 次调用";
+            summary.Text = data.totals.calls == 0 && data.totals.total == 0 ? "所选时段没有可统计的调用" :
+                "已记录 " + data.totals.total.ToString("N0") + " Token     ·     " + DisplayCalls(data.totals) + " 次调用";
             if (data.latest != null) {
                 DateTimeOffset at;
                 string time = DateTimeOffset.TryParse(data.latest.at, out at) ? at.ToLocalTime().ToString("MM-dd HH:mm") : "";
@@ -512,9 +568,9 @@ namespace HakimiDesktop
             try {
                 for (int i = data.daily.Count - 1; i >= 0; i--) {
                     Usage day = data.daily[i];
-                    ledger.Items.Add(new ListViewItem(new string[] { day.date, day.calls.ToString("N0"),
-                        Metric(day.input, day.known.input, day.calls), Metric(day.output, day.known.output, day.calls),
-                        Metric(day.cache, day.known.cache, day.calls) }));
+                    ledger.Items.Add(new ListViewItem(new string[] { day.date, DisplayCalls(day),
+                        Metric(day, "input", day.input, day.known.input), Metric(day, "output", day.output, day.known.output),
+                        Metric(day, "cache", day.cache, day.known.cache) }));
                 }
             } finally { ledger.EndUpdate(); }
             charts.ShowSnapshot(data);

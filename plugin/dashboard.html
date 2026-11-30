@@ -65,7 +65,7 @@
         <label for="days">时间</label>
         <select id="days" disabled>
           <option value="1">今天</option><option value="7" selected>近 7 天</option>
-          <option value="30">近 30 天</option><option value="90">近 90 天</option><option value="365">近 365 天</option>
+          <option value="30">近 30 天</option><option value="90">近 90 天</option><option value="365">近 365 天</option><option value="0">累计（图表近 365 天）</option>
         </select>
         <button id="refresh" type="button" disabled>读取本地用量</button>
       </div>
@@ -103,7 +103,7 @@
       <h2>按模型与档位比较速度</h2>
       <p class="note" id="speed-note"></p>
       <div class="scroll" id="speed-table"><table>
-        <thead><tr><th scope="col">模型 / 档位</th><th scope="col">中位数 tok/s</th><th scope="col">桌面样本</th><th scope="col">CLI 样本</th></tr></thead>
+        <thead><tr><th scope="col">模型 / 档位</th><th scope="col">中位数 tok/s</th><th scope="col">首 Token 秒数（样本数）</th><th scope="col">总耗时中位秒数</th><th scope="col">桌面样本</th><th scope="col">CLI 样本</th></tr></thead>
         <tbody id="speeds"></tbody>
       </table></div>
       <h2>最近一次调用</h2>
@@ -118,8 +118,10 @@
     const el = id => document.getElementById(id);
     const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
     const format = value => Number.isFinite(value) ? number.format(value) : '—';
-    const amount = (row, key) => row.known?.[key] > 0 ? format(row[key]) : '—';
-    const sourceNames = { desktop: '桌面端', cli: 'CLI' };
+    const amount = (row, key) => row.known?.[key] > 0
+      ? ((row.partial?.[key] || row.known[key] < row.calls) ? '≥ ' : '') + format(row[key]) : '—';
+    const calls = row => row.unknownCalls ? (row.calls ? '≥ ' + format(row.calls) : '—') : format(row.calls);
+    const sourceNames = { desktop: '桌面端', cli: 'CLI', legacy: '旧账本未分摊' };
     const time = value => {
       const date = new Date(value);
       return value && Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { hour12: false }) : '时间未知';
@@ -133,6 +135,25 @@
     }
     let cliExpiry;
     let cliPoll, cliEpoch = 0, cliReading = false, cliInView = false;
+    let historyStamp, historyPoll, historyReading = false, historyInView = false;
+    function canPollHistory() {
+      return connected && canRead && historyStamp && historyInView && !el('content').hidden && document.visibilityState === 'visible';
+    }
+    async function checkHistory() {
+      if (!canPollHistory() || el('refresh').disabled || historyReading) return;
+      historyReading = true;
+      try {
+        const res = await request('tools/call', { name: 'history_revision', arguments: {} });
+        const stamp = res?._meta?.['hakimi-usage/revision'];
+        if (canPollHistory() && typeof stamp === 'string' && historyStamp !== stamp) await refresh(true);
+      } catch { /* Explicit refresh remains available when this host cannot watch. */ }
+      finally { historyReading = false; }
+    }
+    function syncHistory() {
+      if (canPollHistory()) {
+        if (!historyPoll) historyPoll = setInterval(checkHistory, 12000);
+      } else if (historyPoll) { clearInterval(historyPoll); historyPoll = null; }
+    }
     function canPollCli() {
       return connected && canRead && !el('content').hidden && el('cli-details').open &&
         cliInView && document.visibilityState === 'visible' && document.hasFocus();
@@ -199,7 +220,7 @@
     function renderDailyTable() {
       if (!el('daily-details').open) return;
       el('daily').replaceChildren(...dailyRows.slice().reverse().map(day => tableRow(
-        [day.date, amount(day, 'input'), amount(day, 'output'), amount(day, 'cache'), format(day.calls)]
+        [day.date, amount(day, 'input'), amount(day, 'output'), amount(day, 'cache'), calls(day)]
       )));
     }
     el('daily-details').addEventListener('toggle', renderDailyTable);
@@ -217,7 +238,7 @@
         cell.type = 'button';
         cell.tabIndex = -1;
         cell.dataset.level = day.total > 0 ? Math.ceil(4 * Math.log1p(day.total) / Math.log1p(peak)) : 0;
-        cell.title = day.date + ' · ' + (day.calls ? format(day.total) + ' Token · ' + format(day.calls) + ' 次调用' : '没有记录');
+        cell.title = day.date + ' · ' + (day.total ? format(day.total) + ' Token · ' + calls(day) + ' 次调用' : '没有记录');
         cell.setAttribute('aria-label', cell.title);
         fragment.append(cell);
       }
@@ -263,10 +284,10 @@
       }
       el('days').value = String(data.days);
       for (const key of ['input', 'output', 'cache']) el(key).textContent = amount(totals, key);
-      el('calls').textContent = format(totals.calls);
+      el('calls').textContent = calls(totals);
       const cache = data.cache;
       el('hit-rate').textContent = Number.isFinite(cache.hitRate) ? format(cache.hitRate) + '%' : '暂无可计算记录';
-      el('coverage').textContent = '覆盖 ' + format(cache.coveredCalls) + ' / ' + format(totals.calls)
+      el('coverage').textContent = '覆盖 ' + format(cache.coveredCalls) + ' / ' + calls(totals)
         + ' 次调用。仅计两个输入字段均已知且总输入大于零的记录。'
         + (cache.coveredCalls ? '命中 ' + format(cache.cachedTokens) + ' / ' + format(cache.totalInputTokens) + ' 输入 Token。' : '');
       const sample = data.desktopCache;
@@ -276,7 +297,9 @@
       el('desktop-cache-result').textContent = sample?.label || '所选时段没有已记录的桌面调用。';
       el('desktop-cache-values').textContent = sample ? [time(sample.at), sample.model || '模型未知',
         '未缓存输入 ' + format(sample.uncachedTokens), '缓存读取 ' + format(sample.cachedTokens),
-        Number.isFinite(sample.hitRate) ? '命中 ' + format(sample.hitRate) + '%' : '命中率未知'].join(' · ') : '';
+        Number.isFinite(sample.hitRate) ? '命中 ' + format(sample.hitRate) + '%' : '命中率未知',
+        Number.isFinite(sample.estimatedContext) ? '当次启动时估算上下文 ' + format(sample.estimatedContext) +
+          (sample.contextLimit ? ' / ' + format(sample.contextLimit) : '') + ' Token' : null].filter(Boolean).join(' · ') : '';
       showDailyHeatmap(data.daily);
       showCliStatus(data.cliStatus);
       el('speed-table').hidden = !data.speedGroups.length;
@@ -284,10 +307,10 @@
         ? '每组采用所选时段内最近至多 200 条具有输出、模型与完整耗时的样本。'
         : '该时段没有同时记录模型、输出与完整耗时的速度样本。';
       el('speeds').replaceChildren(...data.speedGroups.map(group => tableRow([
-        group.model + ' / ' + (group.effort || '档位未记录'), format(group.medianTps), format(group.desktop), format(group.cli)
+        group.model + ' / ' + (group.effort || '档位未记录'), format(group.medianTps), format(group.medianTtft) + '（' + group.ttftCount + '）', format(group.medianDuration), format(group.desktop), format(group.cli)
       ])));
-      el('period-note').textContent = totals.calls
-        ? '仅汇总本机归档中已记录的数值。— 表示该字段没有记录。'
+      el('period-note').textContent = totals.total
+        ? '已记录 ' + format(totals.total) + ' Token。≥ 表示仅有部分记录，— 表示缺少该字段。'
         : '所选时段没有可统计的调用。更早的记录可切换时间范围查看。';
       el('latest').textContent = latest
         ? [time(latest.at), sourceNames[latest.source], latest.model || '模型未知',
@@ -295,14 +318,17 @@
         : '没有可显示的调用样本。';
       list('sources', Object.entries(data.sources).map(([key, source]) => {
         const label = sourceNames[key] || key;
-        if (source.available === false) return label + ' · 未找到归档目录';
+        if (key === 'legacy') return label + ' · ' + format(source.total) + ' Token';
+        if (source.available === false && !source.archive) return label + ' · 未找到归档目录';
         if (source.available === null) return label + ' · 归档目录无法读取';
-        return label + ' · ' + format(source.files) + ' 份归档 · ' + format(source.calls) + ' 次调用';
+        return label + ' · ' + format(source.files) + ' 份归档 · ' + calls(source) + ' 次调用' + (source.archive ? '（含旧账本）' : '');
       }));
       dailyRows = data.daily;
       renderDailyTable();
       list('warnings', data.warnings || []);
       el('content').hidden = false;
+      historyStamp = data.historyRevision;
+      syncHistory();
       syncCliPolling();
       el('refresh').textContent = '刷新';
       el('status').textContent = '更新于 ' + time(data.generatedAt);
@@ -342,11 +368,12 @@
       el('refresh').disabled = busy || !canRead;
       el('days').disabled = busy || !canRead;
     }
-    async function refresh() {
+    async function refresh(background = false) {
       if (el('refresh').disabled) return;
       const days = Number(el('days').value);
       setBusy(true);
-      el('content').hidden = true;
+      if (background !== true) el('content').hidden = true;
+      syncHistory();
       syncCliPolling();
       el('status').textContent = '正在读取本地归档…';
       try {
@@ -376,6 +403,7 @@
         updateTheme(msg.params);
       } else if (msg.method === 'ui/resource-teardown') {
         connected = false;
+        syncHistory();
         syncCliPolling();
         send({ id: msg.id, result: {} });
       } else if (msg.id !== undefined) {
@@ -383,6 +411,11 @@
       }
     });
     el('refresh').addEventListener('click', refresh);
+    new IntersectionObserver(entries => {
+      historyInView = entries[entries.length - 1].isIntersecting;
+      syncHistory();
+    }).observe(document.querySelector('main'));
+    document.addEventListener('visibilitychange', syncHistory);
     new IntersectionObserver(entries => {
       cliInView = entries[entries.length - 1].isIntersecting;
       syncCliPolling();
@@ -401,7 +434,7 @@
       }
       try {
         const host = await request('ui/initialize', {
-          appInfo: { name: 'hakimi-usage', version: '0.3.0' },
+          appInfo: { name: 'hakimi-usage', version: '0.4.0' },
           appCapabilities: { availableDisplayModes: ['inline'] },
           protocolVersion: '2026-01-26'
         });

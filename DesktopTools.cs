@@ -1,8 +1,13 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Principal;
+using System.Threading;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -17,7 +22,10 @@ namespace HakimiDesktop
         internal static readonly Version Installed = typeof(Program).Assembly.GetName().Version;
         private static readonly Regex RepositoryName = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\z");
         private static readonly Regex StableTag = new Regex(@"\Av?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z");
-        private string repository;
+        private string repository, assetDigest;
+        private Uri asset;
+        private long assetSize;
+        internal bool CanInstall { get { return HasUpdate && asset != null; } }
         internal Uri Page { get; private set; }
         internal Version Latest { get; private set; }
         internal string Status { get; private set; }
@@ -95,6 +103,23 @@ namespace HakimiDesktop
                         }
                         Latest = parsed;
                         Page = new Uri("https://github.com/" + repository + "/releases/tag/" + Uri.EscapeDataString(label));
+                        string filename = "Hakimi-Windows-" + parsed.ToString(3) + ".zip";
+                        string expectedUrl = "https://github.com/" + repository + "/releases/download/" + label + "/" + filename;
+                        object assets;
+                        if (metadata.TryGetValue("assets", out assets) && assets is IEnumerable) {
+                            foreach (object entry in (IEnumerable)assets) {
+                                var row = entry as Dictionary<string, object>;
+                                object name, digest, url, size;
+                                long n;
+                                if (row == null || !row.TryGetValue("name", out name) || !Object.Equals(name, filename) ||
+                                    !row.TryGetValue("digest", out digest) || !(digest is string) ||
+                                    !Regex.IsMatch((string)digest, @"^sha256:[0-9a-f]{64}$") ||
+                                    !row.TryGetValue("size", out size) || !Int64.TryParse(Convert.ToString(size), out n) ||
+                                    n <= 0 || n > 64L * 1024 * 1024 || !row.TryGetValue("browser_download_url", out url) ||
+                                    !String.Equals(url as string, expectedUrl, StringComparison.OrdinalIgnoreCase)) continue;
+                                asset = new Uri(expectedUrl); assetDigest = ((string)digest).Substring(7); assetSize = n; break;
+                            }
+                        }
                         int compared = parsed.CompareTo(Installed);
                         Status = compared > 0 ? "有新版本 " + label : (compared == 0 ? "已是最新稳定版" : "本机版本高于最新稳定版 " + label);
                     }
@@ -111,6 +136,94 @@ namespace HakimiDesktop
                 return this;
             });
         }
+        internal string PrepareInstaller()
+        {
+            if (!CanInstall) throw new InvalidOperationException("未找到具有 GitHub SHA-256 摘要的新版包。");
+            var cache = Path.Combine(NativeHost.Local, "HakimiDesktop", "ClientUpdates");
+            NativeHost.Plain(cache);
+            Directory.CreateDirectory(cache);
+            string sid;
+            using (var id = WindowsIdentity.GetCurrent()) sid = id.User.Value;
+            using (var gate = new Mutex(false, @"Global\Hakimi.ClientUpdate." + sid)) {
+                bool held;
+                try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
+                if (!held) throw new IOException("另一个窗口正在下载更新。");
+                try {
+                    string pending = Path.Combine(cache, "pending");
+                    if (NativeHost.Exists(pending)) NativeHost.RemoveOwned(pending);
+                    NativeHost.FreshOwned(pending);
+                    try {
+                        var zip = Path.Combine(pending, "package.zip");
+                        DownloadAsset(zip);
+                        if (NativeHost.Digest(zip) != assetDigest) throw new InvalidDataException("发布包 SHA-256 与 GitHub 不符。");
+                        using (var bundle = ZipFile.OpenRead(zip)) {
+                            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            long total = 0;
+                            foreach (var entry in bundle.Entries) {
+                                if (entry.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
+                                string dest = NativeHost.Child(pending, entry.FullName);
+                                if (entry.FullName == NativeHost.Marker || !seen.Add(dest) || entry.Length > 64L * 1024 * 1024 ||
+                                    (total += entry.Length) > 128L * 1024 * 1024) throw new InvalidDataException("发布包内容无效。");
+                                Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                                using (var source = entry.Open()) using (var output = new FileStream(dest, FileMode.CreateNew))
+                                    source.CopyTo(output);
+                            }
+                        }
+                        File.Delete(zip);
+                        if (File.ReadAllText(Path.Combine(pending, "VERSION")).Trim() != Latest.ToString(3) ||
+                            !String.Equals(File.ReadAllText(Path.Combine(pending, "release-repository.txt")).Trim(), repository, StringComparison.OrdinalIgnoreCase) ||
+                            AssemblyName.GetAssemblyName(Path.Combine(pending, "HakimiSetup.exe")).Version != Latest)
+                            throw new InvalidDataException("下载的安装器与发布仓库、版本不匹配。");
+                        string target = Path.Combine(cache, "v" + Latest.ToString(3));
+                        // Release caches never contain profiles. Preserve a running installer.
+                        foreach (string dir in Directory.GetDirectories(cache, "v*")) {
+                            if (!Regex.IsMatch(Path.GetFileName(dir), @"^v\d+\.\d+\.\d+$")) continue;
+                            if (NativeHost.AnyRunning(dir)) {
+                                if (dir.Equals(target, StringComparison.OrdinalIgnoreCase)) throw new IOException("该版本的安装器已经打开。");
+                                continue;
+                            }
+                            NativeHost.RemoveOwned(dir);
+                        }
+                        Directory.Move(pending, target);
+                        return Path.Combine(target, "HakimiSetup.exe");
+                    } finally { if (Directory.Exists(pending)) NativeHost.RemoveOwned(pending); }
+                } finally { gate.ReleaseMutex(); }
+            }
+        }
+
+        private void DownloadAsset(string output)
+        {
+            Uri next = asset;
+            for (int redirect = 0; redirect <= 4; redirect++) {
+                var request = (HttpWebRequest)WebRequest.Create(next);
+                request.AllowAutoRedirect = false; request.UseDefaultCredentials = false;
+                request.Timeout = request.ReadWriteTimeout = 30000; request.UserAgent = "HakimiDesktop/" + Installed.ToString(3);
+                using (var response = (HttpWebResponse)request.GetResponse()) {
+                    if ((int)response.StatusCode >= 300 && (int)response.StatusCode < 400) {
+                        Uri redirected;
+                        if (!Uri.TryCreate(next, response.Headers["Location"], out redirected) ||
+                            redirected.Scheme != Uri.UriSchemeHttps || !redirected.IsDefaultPort || redirected.UserInfo.Length != 0 ||
+                            !(redirected.Host == "release-assets.githubusercontent.com" || redirected.Host == "objects.githubusercontent.com"))
+                            throw new IOException("GitHub 发行包重定向不受支持。");
+                        next = redirected; continue;
+                    }
+                    if (response.StatusCode != HttpStatusCode.OK || (response.ContentLength >= 0 && response.ContentLength != assetSize))
+                        throw new IOException("下载的文件大小与发布信息不符。");
+                    byte[] buffer = new byte[65536];
+                    using (var input = response.GetResponseStream()) using (var target = new FileStream(output, FileMode.CreateNew)) {
+                        int n;
+                        while ((n = input.Read(buffer, 0, buffer.Length)) > 0) {
+                            if (target.Length + n > assetSize) throw new InvalidDataException("下载文件超过预期大小。");
+                            target.Write(buffer, 0, n);
+                        }
+                        if (target.Length != assetSize) throw new EndOfStreamException();
+                    }
+                    return;
+                }
+            }
+            throw new IOException("发布包重定向次数过多。");
+        }
+
     }
 
     public class ReleaseState
@@ -134,37 +247,14 @@ namespace HakimiDesktop
         private readonly Button clientCheck = new Button();
         private readonly Button releasePage = new Button();
         private Uri clientPage;
+        private ClientRelease latestClient;
+        private readonly Button installClient = new Button();
+        private bool downloading;
         private bool checking, refreshing, waiting;
 
-        internal static async Task<ReleaseState> ReadState(string operation)
+        internal static Task<ReleaseState> ReadState(string operation)
         {
-            if (operation != "Refresh" && operation != "Status" && operation != "Doctor")
-                throw new ArgumentException("未知维护操作。");
-            string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            string script = Path.Combine(Program.InstallDir, "Maintenance.ps1");
-            if (!File.Exists(script)) throw new FileNotFoundException("找不到维护脚本。请重新运行本版本安装器。");
-            var start = new ProcessStartInfo(shell, "-NoProfile -NonInteractive -File \"" + script + "\" -Action " + operation);
-            start.UseShellExecute = false;
-            start.CreateNoWindow = true;
-            start.WorkingDirectory = Path.GetTempPath();
-            start.RedirectStandardOutput = start.RedirectStandardError = true;
-            start.StandardOutputEncoding = start.StandardErrorEncoding = Encoding.UTF8;
-            using (Process child = Process.Start(start)) {
-                var output = child.StandardOutput.ReadToEndAsync();
-                var errors = child.StandardError.ReadToEndAsync();
-                Task done = Task.WhenAll(output, errors);
-                if (operation != "Refresh" && await Task.WhenAny(done, Task.Delay(45000)) != done) {
-                    try { child.Kill(); } catch (InvalidOperationException) { }
-                    throw new TimeoutException("版本或签名检查超时，可稍后重试。");
-                }
-                await done;
-                await Task.Run((Action)child.WaitForExit);
-                string raw = output.Result.Trim();
-                if (raw.Length == 0) throw new InvalidOperationException("维护脚本未返回结果。" + errors.Result.Trim());
-                ReleaseState result = new JavaScriptSerializer().Deserialize<ReleaseState>(raw);
-                if (result == null || String.IsNullOrEmpty(result.state)) throw new InvalidDataException("维护脚本返回了未知结果。");
-                return result;
-            }
+            return Task.Run(() => NativeMaintenance.Read(operation));
         }
 
         internal MaintenanceWindow()
@@ -200,7 +290,9 @@ namespace HakimiDesktop
                 try { using (Process browser = Process.Start(new ProcessStartInfo(clientPage.AbsoluteUri) { UseShellExecute = true })) { } }
                 catch (Exception error) { MessageBox.Show(this, clientPage.AbsoluteUri + Environment.NewLine + error.Message, Text); }
             };
-            clientButtons.Controls.Add(clientCheck); clientButtons.Controls.Add(releasePage);
+            installClient.Text = "下载并安装新版"; installClient.AutoSize = true; installClient.Enabled = false;
+            installClient.Click += delegate { InstallClientUpdate(); };
+            clientButtons.Controls.Add(clientCheck); clientButtons.Controls.Add(installClient); clientButtons.Controls.Add(releasePage);
             page.Controls.Add(clientButtons, 0, 1);
             page.Controls.Add(versions, 0, 2);
             details.Multiline = details.ReadOnly = true;
@@ -219,7 +311,7 @@ namespace HakimiDesktop
             buttons.Controls.Add(check); buttons.Controls.Add(update); page.Controls.Add(buttons, 0, 4);
             Shown += delegate { Inspect(); InspectClient(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e) {
-                if (refreshing) { e.Cancel = true; return; }
+                if (refreshing || downloading) { e.Cancel = true; return; }
                 waiting = false;
             };
         }
@@ -228,6 +320,7 @@ namespace HakimiDesktop
         {
             if (!clientCheck.Enabled) return;
             clientCheck.Enabled = false;
+            installClient.Enabled = false;
             ClientRelease release = ClientRelease.FromInstallation();
             string prefix = "哈基米 " + ClientRelease.Installed.ToString(3) + "    ";
             clientVersion.Text = prefix + release.Status;
@@ -237,7 +330,27 @@ namespace HakimiDesktop
             if (IsDisposed || Disposing) return;
             clientPage = release.Page;
             clientVersion.Text = prefix + release.Status;
+            latestClient = release; installClient.Enabled = !waiting && !refreshing && release.CanInstall;
             clientCheck.Enabled = true;
+        }
+
+        private async void InstallClientUpdate()
+        {
+            ClientRelease release = latestClient;
+            if (downloading || waiting || refreshing || release == null || !release.CanInstall) return;
+            if (MessageBox.Show(this, "下载、校验并启动哈基米 " + release.Latest.ToString(3) +
+                " 安装器？请保存工作并退出旧的哈基米窗口。", Text, MessageBoxButtons.OKCancel) != DialogResult.OK) return;
+            downloading = true; clientCheck.Enabled = installClient.Enabled = update.Enabled = false;
+            clientVersion.Text = "正在从 GitHub 下载并校验安装包…";
+            try {
+                string setup = await Task.Run((Func<string>)release.PrepareInstaller);
+                using (Process started = Process.Start(new ProcessStartInfo(setup, "--wait-for-exit") {
+                    UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(setup) })) { }
+                downloading = false; Close();
+            } catch (Exception error) {
+                downloading = false; clientCheck.Enabled = true; installClient.Enabled = release.CanInstall;
+                clientVersion.Text = error.Message; Inspect();
+            }
         }
 
         private async void Inspect()
@@ -287,12 +400,11 @@ namespace HakimiDesktop
             if (checking || refreshing || waiting) return;
             check.Enabled = false;
             try {
-                string host = Path.Combine(Program.InstallDir, "host", "Antigravity.exe");
                 waiting = true;
                 update.Text = "取消等待";
                 versions.Text = "等待哈基米聊天窗口和后台进程退出…";
                 details.Text = "保存工作后，退出哈基米聊天窗口及其后台进程。维护窗口会在退出后开始同步。";
-                while (waiting && await Task.Run(() => Program.PrivateHostRunning(host))) await Task.Delay(750);
+                while (waiting && await Task.Run((Func<bool>)NativeMaintenance.PrivateHostRunning)) await Task.Delay(750);
                 if (!waiting || IsDisposed || Disposing) return;
                 waiting = false; refreshing = true;
                 update.Enabled = false;
