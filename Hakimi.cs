@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: System.Reflection.AssemblyTitle("哈基米")]
 [assembly: System.Reflection.AssemblyProduct("Hakimi Desktop")]
 [assembly: System.Reflection.AssemblyVersion("0.4.0.0")]

@@ -37,7 +37,7 @@ if ($VerificationHarness) {
     $entry = @('/main:HakimiDesktop.NativeSetupChecks')
     $sourceFiles += (Join-Path $PSScriptRoot 'tests/NativeSetupChecks.cs')
 }
-& $csc /nologo $target @entry /platform:anycpu /optimize+ /codepage:65001 /reference:System.dll /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll /reference:System.Management.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll @references "/win32icon:$iconFile" "/out:$outFile" @sourceFiles
+& $csc /nologo $target @entry /platform:anycpu /optimize+ /codepage:65001 "/win32manifest:$(Join-Path $PSScriptRoot 'desktop.manifest')" /reference:System.dll /reference:System.Core.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll /reference:System.Management.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll @references "/win32icon:$iconFile" "/out:$outFile" @sourceFiles
 if ($LASTEXITCODE -ne 0 -or ![IO.File]::Exists($outFile)) { throw 'Hakimi launcher compilation failed.' }
 $expected = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION')).Trim()
 if ([Reflection.AssemblyName]::GetAssemblyName($outFile).Version.ToString() -ne "$expected.0") {
